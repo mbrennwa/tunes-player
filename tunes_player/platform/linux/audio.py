@@ -17,6 +17,7 @@ from tunes_player.core.volume import (
     VolumeController,
     VolumeEndpoint,
     VolumeListener,
+    VolumeReadError,
     VolumeSubscriptionHub,
     is_alsa_endpoint_id,
     pipewire_endpoint_id,
@@ -27,6 +28,7 @@ _PACTL_VOLUME = re.compile(r"(\d+)%")
 _WPCTL_VOLUME = re.compile(r"Volume:\s*([\d.]+)", re.IGNORECASE)
 
 log = logging.getLogger(__name__)
+_COMMAND_TIMEOUT_SEC = 2.0
 _PACTL_SINK_SHORT = re.compile(r"^(?P<id>\d+)\s+(?P<name>\S+)\s+(?P<desc>.+)$")
 _WPCTL_TREE_CHARS = re.compile(r"[│├└─]")
 # wpctl inspect marks some properties with a leading "*".
@@ -254,8 +256,12 @@ class _SubprocessVolumeController(ABC):
     def _probe_args(self) -> list[str]: ...
 
     def get_level(self) -> float:
-        raw = self._run([self._command, *self._get_volume_args()], check=True).stdout.strip()
-        return self._parse_level(raw)
+        try:
+            args = [self._command, *self._get_volume_args()]
+            raw = self._run(args, check=True).stdout.strip()
+            return self._parse_level(raw)
+        except (subprocess.CalledProcessError, ValueError, IndexError) as exc:
+            raise VolumeReadError(f"Could not read {self._command} volume: {exc}") from exc
 
     def set_level(self, level: float) -> None:
         clamped = max(0.0, min(1.0, level))
@@ -323,12 +329,16 @@ class _SubprocessVolumeController(ABC):
     def _mpv_device_for(self, endpoint: VolumeEndpoint) -> str | None: ...
 
     def _run(self, args: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            args,
-            check=check,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            return subprocess.run(
+                args,
+                check=check,
+                capture_output=True,
+                text=True,
+                timeout=_COMMAND_TIMEOUT_SEC,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(str(exc)) from exc
 
 
 class WpctlVolumeController(_SubprocessVolumeController):
@@ -420,7 +430,7 @@ class PactlVolumeController(_SubprocessVolumeController):
     def _parse_level(self, raw: str) -> float:
         match = _PACTL_VOLUME.search(raw)
         if match is None:
-            return 0.72
+            raise VolumeReadError(f"Unexpected pactl volume output: {raw!r}")
         return max(0.0, min(1.0, int(match.group(1)) / 100))
 
     def _mpv_device_for(self, endpoint: VolumeEndpoint) -> str:
@@ -546,27 +556,33 @@ class LinuxOutputController:
         return bool(self._alsa_volume_endpoints() or self._list_sink_endpoints())
 
     def get_level(self) -> float:
-        endpoint_id = self._active_alsa_endpoint_id()
-        if endpoint_id is not None and self._alsa_has_hardware_volume():
-            from tunes_player.platform.linux.alsa_mixer import alsa_get_level_for_endpoint
+        from tunes_player.platform.linux.alsa_mixer import mixer_lock
 
-            return alsa_get_level_for_endpoint(endpoint_id)
-        if self.uses_device_volume and self._sink_backend is not None:
-            return self._sink_backend.get_level()
-        return self._software_level
+        # Sink volume follows the ALSA mixer, so this also waits for probes.
+        with mixer_lock:
+            endpoint_id = self._active_alsa_endpoint_id()
+            if endpoint_id is not None and self._alsa_has_hardware_volume():
+                from tunes_player.platform.linux.alsa_mixer import (
+                    alsa_get_level_for_endpoint,
+                )
+
+                return alsa_get_level_for_endpoint(endpoint_id)
+            if self.uses_device_volume and self._sink_backend is not None:
+                return self._sink_backend.get_level()
+            return self._software_level
 
     def begin_volume_gesture(self) -> None:
         """Pause inbound stack reads while the UI slider is dragged."""
         self._volume_gesture_active = True
 
     def end_volume_gesture(self) -> None:
+        # Keep the watcher baseline at the last written level, so a change made
+        # elsewhere during the drag is reported now.
         self._volume_gesture_active = False
-        watcher = getattr(self, "_stack_watcher", None)
-        if watcher is not None and self.uses_device_volume:
-            try:
-                watcher.note_applied_level(self.get_level())
-            except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-                pass
+
+    def report_next_level(self) -> None:
+        """Have the watcher report its next successful read as a change."""
+        self._stack_watcher.reset_baseline(report_next=True)
 
     def set_level(self, level: float) -> None:
         clamped = max(0.0, min(1.0, level))
@@ -581,7 +597,11 @@ class LinuxOutputController:
                 self._subscriptions.notify(clamped)
                 return
             if self.uses_device_volume and self._sink_backend is not None:
-                self._sink_backend.set_level(clamped)
+                from tunes_player.platform.linux.alsa_mixer import mixer_lock
+
+                # A probe restores the old level; do not write in the middle of one.
+                with mixer_lock:
+                    self._sink_backend.set_level(clamped)
                 self._note_applied_level(clamped)
                 self._subscriptions.notify(clamped)
                 return

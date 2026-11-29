@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import threading
 import time
@@ -15,11 +16,17 @@ from tunes_player.core.volume import (
     Unsubscribe,
     VolumeEndpoint,
     VolumeListener,
+    VolumeReadError,
     VolumeSubscriptionHub,
 )
 from tunes_player.core.volume_apply import _CHASE_MAX_STEP
 from tunes_player.engines.mpv import MpvEngine
-from tunes_player.platform.linux.audio import WpctlVolumeController
+from tunes_player.platform.linux.audio import (
+    LinuxOutputController,
+    PactlVolumeController,
+    WpctlVolumeController,
+)
+from tunes_player.platform.linux.volume_watch import StackVolumeWatcher
 
 
 class _SlowSinkController:
@@ -225,6 +232,229 @@ class VolumeApplyTests(unittest.TestCase):
 
             self.assertEqual(controller.set_level_calls, [0.12])
             self.assertAlmostEqual(controller.get_level(), 0.12)
+
+
+class _TwoSinkController(_SlowSinkController):
+    """Two outputs with their own levels; records which one each write hit."""
+
+    def __init__(self, config: object, *, delay: float = 0.0) -> None:
+        super().__init__(config, delay=delay)
+        self.active = "pw:a"
+        self.levels = {"pw:a": 0.70, "pw:b": 0.20}
+        self.writes: list[tuple[str, float]] = []
+        self.fail_reads = False
+        self.report_requests = 0
+
+    def get_level(self) -> float:
+        if self.fail_reads:
+            raise VolumeReadError("no level")
+        return self.levels[self.active]
+
+    def set_level(self, level: float) -> None:
+        time.sleep(self._delay)
+        self.levels[self.active] = level
+        self.writes.append((self.active, level))
+        self._subscriptions.notify(level)
+
+    def get_active_endpoint_id(self) -> str | None:
+        return self.active
+
+    def set_active_endpoint(self, endpoint_id: str) -> None:
+        self.active = endpoint_id
+
+    def report_next_level(self) -> None:
+        self.report_requests += 1
+
+
+@patch("tunes_player.core.volume_apply._APPLIED_MAX_AGE_SEC", 0.05)
+class ExternalVolumeChangeTests(unittest.TestCase):
+    """The device changes, or is swapped, behind the back of Tunes (#194)."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.config = ConfigManager(Path(tmp.name) / "config.json")
+        self.config.load()
+
+    def _service(self, **kwargs) -> tuple[PlayerService, _TwoSinkController]:
+        controller = _TwoSinkController(self.config.config, **kwargs)
+        service = PlayerService(config=self.config, volume_controller=controller)
+        self.addCleanup(service.shutdown)
+        return service, controller
+
+    def _applied_then_external(
+        self, level: float
+    ) -> tuple[PlayerService, _TwoSinkController]:
+        service, controller = self._service()
+        service.set_volume(0.54)
+        service.flush_pending_volume_apply()
+        time.sleep(0.1)
+        controller.writes.clear()
+        controller.levels["pw:a"] = level
+        controller.notify_external_level(level)
+        return service, controller
+
+    def test_adjust_starts_from_the_external_level(self) -> None:
+        service, controller = self._applied_then_external(0.11)
+
+        service.set_volume(0.17)
+        service.flush_pending_volume_apply()
+
+        written = [level for _, level in controller.writes]
+        self.assertAlmostEqual(written[0], 0.11 + _CHASE_MAX_STEP)
+        self.assertAlmostEqual(max(written), 0.17)
+
+    def test_request_for_the_old_level_is_not_skipped(self) -> None:
+        service, controller = self._applied_then_external(0.11)
+
+        service.set_volume(0.54)
+        service.flush_pending_volume_apply()
+
+        self.assertAlmostEqual(controller.get_level(), 0.54)
+
+    def test_held_and_released_slider_keeps_an_external_change(self) -> None:
+        service, controller = self._service()
+        service.begin_volume_gesture()
+        service.set_volume(0.45, notify=False)
+        service.flush_pending_volume_apply()
+        time.sleep(0.1)
+        controller.writes.clear()
+        controller.levels["pw:a"] = 0.0
+
+        service.set_volume(0.45, notify=False)
+        service.set_volume(0.45, notify=True)
+        service.end_volume_gesture()
+        service.flush_pending_volume_apply()
+
+        self.assertEqual(controller.writes, [])
+        self.assertEqual(controller.get_level(), 0.0)
+
+    def test_same_level_unmutes(self) -> None:
+        service, controller = self._service()
+        service.toggle_mute()
+        service.flush_pending_volume_apply()
+
+        service.set_volume(0.70)
+        service.flush_pending_volume_apply()
+
+        self.assertFalse(service.get_playback_state().muted)
+        self.assertAlmostEqual(controller.get_level(), 0.70)
+
+    def test_failed_read_writes_nothing_and_recovers(self) -> None:
+        service, controller = self._service()
+        controller.fail_reads = True
+        with self.assertLogs("tunes_player.core.volume_apply", level="WARNING"):
+            service.set_volume(0.40)
+            service.flush_pending_volume_apply()
+        self.assertEqual(controller.writes, [])
+        self.assertEqual(controller.report_requests, 1)
+
+        controller.fail_reads = False
+        service.set_volume(0.30)
+        service.flush_pending_volume_apply()
+
+        self.assertAlmostEqual(controller.get_level(), 0.30)
+
+    def test_output_switch_shows_new_level_without_writing(self) -> None:
+        service, controller = self._service()
+        service.toggle_mute()
+        service.flush_pending_volume_apply()
+        controller.writes.clear()
+
+        service.set_output_sink("pw:b")
+        service.flush_pending_volume_apply()
+
+        state = service.get_playback_state()
+        self.assertAlmostEqual(state.volume, 0.20)
+        self.assertFalse(state.muted)
+        self.assertEqual(controller.writes, [])
+
+    def test_pending_write_does_not_reach_the_new_output(self) -> None:
+        service, controller = self._service(delay=0.05)
+        service.set_volume(1.0)
+        time.sleep(0.02)
+
+        service.set_output_sink("pw:b")
+        time.sleep(0.2)
+
+        self.assertEqual([sink for sink, _ in controller.writes if sink == "pw:b"], [])
+        self.assertAlmostEqual(controller.levels["pw:b"], 0.20)
+        self.assertAlmostEqual(service.get_playback_state().volume, 0.20)
+
+    def test_failed_read_on_switch_asks_for_a_report(self) -> None:
+        service, controller = self._service()
+        controller.fail_reads = True
+
+        service.set_output_sink("pw:b")
+
+        self.assertEqual(controller.report_requests, 1)
+        self.assertEqual(controller.writes, [])
+
+    def test_failed_read_at_startup_keeps_device_volume(self) -> None:
+        controller = _TwoSinkController(self.config.config)
+        controller.fail_reads = True
+        service = PlayerService(config=self.config, volume_controller=controller)
+        self.addCleanup(service.shutdown)
+
+        self.assertEqual(service.get_playback_state().volume_mode, "hardware")
+        self.assertEqual(controller.report_requests, 1)
+
+
+class StackWatcherReportTests(unittest.TestCase):
+    def _watcher(self, levels: list[float], seen: list[float]) -> StackVolumeWatcher:
+        return StackVolumeWatcher(
+            should_watch=lambda: True,
+            read_level=lambda: levels[0],
+            on_external=seen.append,
+            watch_mode=lambda: "poll",
+        )
+
+    def test_requested_report_delivers_the_first_read(self) -> None:
+        seen: list[float] = []
+        watcher = self._watcher([0.2], seen)
+        watcher.reset_baseline(report_next=True)
+
+        watcher._poll_once()
+        watcher._poll_once()
+
+        self.assertEqual(seen, [0.2])
+
+    def test_change_during_a_drag_is_reported_afterwards(self) -> None:
+        seen: list[float] = []
+        levels = [0.45]
+        watcher = self._watcher(levels, seen)
+        watcher.note_applied_level(0.45)
+        controller = object.__new__(LinuxOutputController)
+        controller._stack_watcher = watcher
+        controller.begin_volume_gesture()
+        levels[0] = 0.0
+
+        controller.end_volume_gesture()
+        watcher._poll_once()
+
+        self.assertEqual(seen, [0.0])
+
+
+class SubprocessReadErrorTests(unittest.TestCase):
+    def test_command_failure_is_a_read_error(self) -> None:
+        controller = WpctlVolumeController(MagicMock(output_sink_id=None))
+        controller._cached_endpoints = []
+        failure = subprocess.CalledProcessError(1, "wpctl")
+        with patch.object(controller, "_run", side_effect=failure):
+            with self.assertRaises(VolumeReadError):
+                controller.get_level()
+
+    def test_unreadable_pactl_output_is_not_guessed(self) -> None:
+        controller = PactlVolumeController(MagicMock(output_sink_id=None))
+        with self.assertRaises(VolumeReadError):
+            controller._parse_level("nothing useful")
+
+    def test_hanging_command_raises_os_error(self) -> None:
+        controller = WpctlVolumeController(MagicMock(output_sink_id=None))
+        timeout = subprocess.TimeoutExpired("wpctl", 2)
+        with patch("subprocess.run", side_effect=timeout):
+            with self.assertRaises(OSError):
+                controller._run(["wpctl", "status"])
 
 
 class WpctlTargetCacheTests(unittest.TestCase):

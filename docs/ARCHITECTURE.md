@@ -418,6 +418,16 @@ Linux implementations (platform/linux/audio.py):
   a separate “software volume” fallback when no hardware control exists — clearly
   labeled and **disables bit-perfect**). Device/sink applies are coalesced on a
   worker thread (latest wins) so the UI never blocks on `wpctl`/`pactl`/`amixer`.
+- **The device is the truth** (#194):
+  - A new apply reads the device again unless Tunes wrote to it a moment ago.
+  - A failed read is an error, never a default level.
+  - Only a changed slider value writes, so a change made elsewhere during a drag
+    stays.
+  - Switching outputs cancels pending writes and shows the new output's level
+    without writing it.
+  - Looking up and probing mixers must not mute anything: UCM is queried, never
+    set. Probes run one at a time and only turn the level down; near the bottom
+    nothing is probed.
 - **Software volume fallback:** mpv applies linear gain through its float audio filter
   chain (`volume` filter, ~32-bit float samples). That is the best precision libmpv
   offers; it is **not** 64-bit and **not** bit-perfect. Prefer device/sink volume.

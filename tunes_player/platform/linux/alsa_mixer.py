@@ -5,8 +5,11 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
+
+from tunes_player.core.volume import VolumeReadError
 
 _ALSA_HW_ID = re.compile(r"^alsa:hw:(\d+):(\d+)$")
 _CONTENTS_NUMID = re.compile(
@@ -31,7 +34,11 @@ _USB_MIXER_INFO = re.compile(
     re.IGNORECASE,
 )
 _AMIXER_TIMEOUT_SEC = 2.0
+_PROBE_MIN_LEVEL = 0.1
 _VOLUME_CONTROL_CACHE: dict[tuple[int, int | None, bool], AlsaVolumeControl | None] = {}
+# A probe moves the level for a moment. Hold this around probes, reads and writes
+# so that probes do not overlap and nobody reads a probe level.
+mixer_lock = threading.RLock()
 
 @dataclass(frozen=True)
 class AlsaVolumeControl:
@@ -98,16 +105,17 @@ def discover_output_volume_control(
 ) -> AlsaVolumeControl | None:
     """Return the best main output volume control for this card/device, if any."""
     cache_key = (card, device, verify)
-    if cache_key in _VOLUME_CONTROL_CACHE:
-        return _VOLUME_CONTROL_CACHE[cache_key]
-    from tunes_player.platform.linux.volume_discovery import discover_hardware_volume
+    with mixer_lock:
+        if cache_key in _VOLUME_CONTROL_CACHE:
+            return _VOLUME_CONTROL_CACHE[cache_key]
+        from tunes_player.platform.linux.volume_discovery import discover_hardware_volume
 
-    result = discover_hardware_volume(card, device=device, verify=verify)
-    discovered = result.control
-    _VOLUME_CONTROL_CACHE[cache_key] = discovered
-    if verify and discovered is not None:
-        _VOLUME_CONTROL_CACHE[(card, device, False)] = discovered
-    return discovered
+        result = discover_hardware_volume(card, device=device, verify=verify)
+        discovered = result.control
+        _VOLUME_CONTROL_CACHE[cache_key] = discovered
+        if verify and discovered is not None:
+            _VOLUME_CONTROL_CACHE[(card, device, False)] = discovered
+        return discovered
 
 def discover_output_volume_control_for_endpoint(
     endpoint_id: str,
@@ -130,16 +138,18 @@ def alsa_mixer_adjustable(card: int) -> bool:
     return discover_output_volume_control(card, verify=True) is not None
 
 def alsa_get_level_for_endpoint(endpoint_id: str) -> float:
-    control = discover_output_volume_control_for_endpoint(endpoint_id)
-    if control is None:
-        return 0.72
-    return _read_normalized_level(control.card, control)
+    with mixer_lock:
+        control = discover_output_volume_control_for_endpoint(endpoint_id)
+        if control is None:
+            raise VolumeReadError(f"No volume control for {endpoint_id}")
+        return _read_normalized_level(control.card, control)
 
 def alsa_set_level_for_endpoint(endpoint_id: str, level: float) -> None:
-    control = discover_output_volume_control_for_endpoint(endpoint_id)
-    if control is None:
-        return
-    _write_normalized_level(control.card, control, max(0.0, min(1.0, level)))
+    with mixer_lock:
+        control = discover_output_volume_control_for_endpoint(endpoint_id)
+        if control is None:
+            return
+        _write_normalized_level(control.card, control, max(0.0, min(1.0, level)))
 
 def alsa_pcm_device_is_digital_output(card: int, device: int) -> bool:
     """True when ALSA exposes this PCM as an HDMI/DP jack without local pvolume."""
@@ -374,23 +384,31 @@ def _candidate_score(
     )
 
 def _verify_control(card: int, control: AlsaVolumeControl) -> bool:
-    before = _read_normalized_level(card, control)
-    if before >= 0.55:
+    with mixer_lock:
+        try:
+            before = _read_normalized_level(card, control)
+        except VolumeReadError:
+            return False
+        # A probe only ever turns the level down. Near the bottom there is no room,
+        # and a sound server may attenuate further than this control can, so that
+        # writing the old value back would get louder. Trust the control there.
+        if before < _PROBE_MIN_LEVEL:
+            return True
         target = max(0.0, before - 0.2)
-    else:
-        target = min(1.0, before + 0.2)
-    if abs(target - before) < 0.05:
-        target = 0.35 if before >= 0.5 else 0.85
-    _write_normalized_level(card, control, target)
-    after = _read_normalized_level(card, control)
-    _write_normalized_level(card, control, before)
-    return abs(after - before) >= 0.05 and abs(after - target) <= 0.1
+        _write_normalized_level(card, control, target)
+        try:
+            after = _read_normalized_level(card, control)
+        except VolumeReadError:
+            return False
+        finally:
+            _write_normalized_level(card, control, before)
+        return abs(after - before) >= 0.05 and abs(after - target) <= 0.1
 
 def _read_normalized_level(card: int, control: AlsaVolumeControl) -> float:
     try:
         result = _run_amixer(card, "get", control.scontrol)
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        return 0.72
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise VolumeReadError(f"Could not read {control.scontrol}: {exc}") from exc
     percents: list[int] = []
     for line in result.stdout.splitlines():
         if "Playback" not in line and "Mono:" not in line:
@@ -413,10 +431,10 @@ def _level_from_raw_values(output: str, control: AlsaVolumeControl) -> float:
         if match is not None:
             values.append(int(match.group(1)))
     if not values:
-        return 0.72
+        raise VolumeReadError(f"No playback level for {control.scontrol}")
     span = control.max_val - control.min_val
     if span <= 0:
-        return 0.72
+        raise VolumeReadError(f"Empty value range for {control.scontrol}")
     normalized = (sum(values) / len(values) - control.min_val) / span
     return max(0.0, min(1.0, normalized))
 

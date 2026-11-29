@@ -62,6 +62,7 @@ class StackVolumeWatcher:
         self._reset = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_level: float | None = None
+        self._report_next = False
         self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
 
@@ -91,10 +92,15 @@ class StackVolumeWatcher:
             self._thread = None
             self._last_level = None
 
-    def reset_baseline(self) -> None:
-        """Forget last-seen level after endpoint / mode changes."""
+    def reset_baseline(self, *, report_next: bool = False) -> None:
+        """Forget last-seen level after endpoint / mode changes.
+
+        With ``report_next`` the next successful read is reported instead of
+        silently becoming the baseline.
+        """
         with self._lock:
             self._last_level = None
+            self._report_next = report_next
         self._reset.set()
 
     def note_applied_level(self, level: float) -> None:
@@ -215,7 +221,8 @@ class StackVolumeWatcher:
             if last is not None and abs(last - level) < _DELTA:
                 return
             self._last_level = level
-            is_first = last is None
+            is_first = last is None and not self._report_next
+            self._report_next = False
         if is_first:
             # Establish baseline without treating current OS level as an inbound event.
             return

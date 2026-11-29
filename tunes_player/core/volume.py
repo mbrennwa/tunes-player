@@ -53,6 +53,10 @@ def debug_volume_trace(msg: str, *args: object) -> None:
 SYSTEM_DEFAULT_SINK_ID = "__system_default__"
 
 
+class VolumeReadError(OSError):
+    """The device level could not be read; callers must not guess one."""
+
+
 def is_alsa_endpoint_id(endpoint_id: str | None) -> bool:
     return bool(endpoint_id and endpoint_id.startswith("alsa:"))
 
