@@ -40,8 +40,8 @@ def _discover_ucm_volume_hint(card: int) -> UcmVolumeHint | None:
         return None
     if "HiFi" not in dump and "hifi" not in dump.casefold():
         return None
-    if _run_alsaucm(card_id, "set", "_verb", "HiFi") is None:
-        return None
+    # Query only. Never ``set`` a verb or device: its UCM sequences change the
+    # mixer, and can mute every output of the card.
     devices = _list_ucm_devices(card_id, dump)
     if not devices:
         devices = ["Speaker", "Headphones", "Line", "Line Out", "LineOut"]

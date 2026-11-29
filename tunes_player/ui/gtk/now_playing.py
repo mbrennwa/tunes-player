@@ -18,12 +18,21 @@ from tunes_player.core.volume import debug_volume_trace
 from tunes_player.ui.gtk.art import ArtLoader
 from tunes_player.ui.gtk.util import format_duration, join_detail, source_label
 
-# Fallback clear for keyboard/scroll volume changes (real drags use GestureDrag).
+# Fallback clear for keyboard/scroll volume changes (pointer drags end on release).
 _VOLUME_GESTURE_FALLBACK_MS = 500
+
+_POINTER_DOWN_EVENTS = (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.TOUCH_BEGIN)
+_POINTER_UP_EVENTS = (
+    Gdk.EventType.BUTTON_RELEASE,
+    Gdk.EventType.TOUCH_END,
+    Gdk.EventType.TOUCH_CANCEL,
+    Gdk.EventType.GRAB_BROKEN,
+)
 
 _TIME_LABEL_CHARS = 7  # wide enough for "0:00:00"
 # Keep UI seeks inside mpv-safe range (see engines/mpv._SEEK_END_MARGIN_SEC).
 _SEEK_END_MARGIN_SEC = 1.0
+_SEEK_REPEAT_SEC = 0.5
 _ART_PIXEL_SIZE = 48
 _VOLUME_SLIDER_WIDTH = 180
 _CONTROLS_WIDTH = 388  # prev · play · next · volume · queue + spacing
@@ -175,7 +184,7 @@ class NowPlayingBar(Gtk.Box):
         self._volume.set_size_request(_VOLUME_SLIDER_WIDTH, -1)
         self._volume.set_draw_value(False)
         self._volume.connect("change-value", self._on_volume_change_value)
-        self._attach_drag_gesture(
+        self._attach_pointer_hold(
             self._volume,
             self._begin_volume_drag,
             self._end_volume_drag,
@@ -212,8 +221,7 @@ class NowPlayingBar(Gtk.Box):
         self._progress.set_draw_value(False)
         self._progress.set_sensitive(False)
         self._progress.connect("change-value", self._on_progress_change_value)
-        self._progress.connect("value-changed", self._on_progress_value_changed)
-        self._attach_drag_gesture(
+        self._attach_pointer_hold(
             self._progress,
             self._begin_seek_drag,
             self._end_seek_drag,
@@ -235,6 +243,7 @@ class NowPlayingBar(Gtk.Box):
         self._updating_volume = False
         self._seeking = False
         self._pending_seek: float | None = None
+        self._held_seek_sec: float | None = None
         self._seek_apply_id: int | None = None
         self._progress_track_id: str | None = None
         self._shown_sec = 0.0
@@ -278,19 +287,39 @@ class NowPlayingBar(Gtk.Box):
             return
         self._service.toggle_play_pause()
 
-    def _attach_drag_gesture(
+    def _attach_pointer_hold(
         self,
         widget: Gtk.Widget,
-        on_begin: Callable[[], None],
-        on_end: Callable[[], None],
+        on_down: Callable[[], None],
+        on_up: Callable[[], None],
     ) -> None:
-        gesture = Gtk.GestureDrag.new()
-        gesture.connect("drag-begin", lambda *_: on_begin())
-        gesture.connect("drag-end", lambda *_: on_end())
-        widget.add_controller(gesture)
+        """Report how long the pointer is held on ``widget``.
+
+        A Gtk.Scale claims the pointer for its own drag, which ends a gesture added
+        next to it right at the press. Raw events are not affected by that.
+        """
+
+        def on_event(controller: Gtk.EventControllerLegacy, *_args: object) -> bool:
+            # The signal's own event argument arrives as None in PyGObject.
+            event = controller.get_current_event()
+            if event is None:
+                return False
+            kind = event.get_event_type()
+            if kind in _POINTER_DOWN_EVENTS:
+                on_down()
+            elif kind in _POINTER_UP_EVENTS:
+                debug_volume_trace("pointer up event=%s", kind.value_nick)
+                on_up()
+            return False
+
+        controller = Gtk.EventControllerLegacy()
+        controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        controller.connect("event", on_event)
+        widget.add_controller(controller)
 
     def _begin_seek_drag(self) -> None:
         self._seeking = True
+        self._held_seek_sec = None
 
     def _playback_duration(self, state: PlaybackState) -> float | None:
         duration = state.duration_sec
@@ -318,30 +347,31 @@ class NowPlayingBar(Gtk.Box):
         _scroll_type: Gtk.ScrollType,
         value: float,
     ) -> bool:
-        if self._updating_progress or self._seeking:
+        if self._updating_progress:
             return True
         duration = self._playback_duration(self._service.get_playback_state())
         if duration is None:
             return True
-        self._apply_seek(value * duration)
-        return True
-
-    def _on_progress_value_changed(self, scale: Gtk.Scale) -> None:
-        if self._updating_progress or not self._seeking:
-            return
-        duration = self._playback_duration(self._service.get_playback_state())
-        if duration is None:
-            return
         position_sec = self._clamp_seek_position(
-            max(0.0, min(scale.get_value(), 1.0)) * duration,
+            max(0.0, min(value, 1.0)) * duration,
             duration,
         )
-        fraction = position_sec / duration
-        if abs(scale.get_value() - fraction) > 0.001:
-            self._set_progress_fraction(fraction)
+        if not self._seeking:
+            self._apply_seek(position_sec)
+            return True
+        # A held slider repeats its position; seeking there again would restart
+        # the audio each time.
+        if (
+            self._held_seek_sec is not None
+            and abs(position_sec - self._held_seek_sec) < _SEEK_REPEAT_SEC
+        ):
+            return True
+        self._held_seek_sec = position_sec
+        self._set_progress_fraction(position_sec / duration, allow_decrease=True)
         self._update_seek_labels(position_sec, duration)
         self._pending_seek = position_sec
         self._schedule_seek_apply()
+        return True
 
     def _apply_seek(self, position_sec: float) -> None:
         duration = self._playback_duration(self._service.get_playback_state())
@@ -361,9 +391,7 @@ class NowPlayingBar(Gtk.Box):
             fraction = max(self._progress.get_value(), fraction)
         self._updating_progress = True
         self._progress.handler_block_by_func(self._on_progress_change_value)
-        self._progress.handler_block_by_func(self._on_progress_value_changed)
         self._progress.set_value(fraction)
-        self._progress.handler_unblock_by_func(self._on_progress_value_changed)
         self._progress.handler_unblock_by_func(self._on_progress_change_value)
         self._updating_progress = False
 
@@ -374,7 +402,8 @@ class NowPlayingBar(Gtk.Box):
     def _apply_pending_seek(self) -> bool:
         self._seek_apply_id = None
         if self._seeking and self._pending_seek is not None:
-            self._apply_seek(self._pending_seek)
+            position_sec, self._pending_seek = self._pending_seek, None
+            self._apply_seek(position_sec)
         return False
 
     def _update_seek_labels(self, position_sec: float, duration_sec: float) -> None:
@@ -399,6 +428,7 @@ class NowPlayingBar(Gtk.Box):
         if self._volume_drag_clear_id is not None:
             GLib.source_remove(self._volume_drag_clear_id)
             self._volume_drag_clear_id = None
+        debug_volume_trace("slider press")
         if not self._volume_dragging:
             self._service.begin_volume_gesture()
         self._volume_dragging = True

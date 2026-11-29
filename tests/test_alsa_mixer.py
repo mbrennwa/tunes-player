@@ -75,7 +75,7 @@ Simple mixer control 'Mic',0
                 return subprocess_completed(mic_get)
             raise AssertionError(f"unexpected amixer call: {cmd}")
 
-        levels = iter([0.48, 0.68, 0.48])
+        levels = iter([0.48, 0.28, 0.48])
 
         def fake_read(card: int, control: AlsaVolumeControl) -> float:
             del card, control

@@ -250,11 +250,13 @@ class PlayerService:
         )
         self._normalize_volume_control_config()
         self._device_volume = self._has_device_volume()
+        startup_level_unread = False
         if self._device_volume and self._volume_controller is not None:
             try:
                 self._volume = self._volume_controller.get_level()
             except OSError:
-                self._device_volume = False
+                log.warning("Could not read device volume at startup", exc_info=True)
+                startup_level_unread = True
         normalize = getattr(
             self._volume_controller, "normalize_output_sink_config", None
         )
@@ -264,6 +266,8 @@ class PlayerService:
             get_controller=lambda: self._volume_controller,
             run_on_main_thread=self._run_on_main_thread,
             apply_inbound_level=self._apply_inbound_device_volume,
+            # The dropped request left the slider and the device out of step.
+            on_read_failed=self._report_next_device_level,
         )
         self._debug_volume_no_stack_sync = debug_isolate_volume_from_stack()
         if self._debug_volume_no_stack_sync:
@@ -279,6 +283,8 @@ class PlayerService:
             self._volume_controller_unsubscribe = self._volume_controller.subscribe(
                 self._volume_apply.on_device_volume_level
             )
+        if startup_level_unread:
+            self._report_next_device_level()
         self._device_output_fallback = False
         self._is_playing = False
         self._playlist_meta: list[Track] = []
@@ -1441,6 +1447,8 @@ class PlayerService:
         self._device_volume = detected
         if was_device_volume != detected:
             self._log_hardware_volume_discovery()
+        if detected and not was_device_volume:
+            self._adopt_output_volume()
         if was_device_volume and not detected:
             self._apply_engine_volume_policy()
             self._emit("playback_changed")
@@ -1817,7 +1825,14 @@ class PlayerService:
     def set_volume(self, level: float, *, notify: bool = True) -> None:
         if not self.volume_control_enabled():
             return
-        self._volume = max(0.0, min(1.0, level))
+        level = max(0.0, min(1.0, level))
+        if not self._muted and abs(level - self._volume) < 1e-4:
+            # A held or released slider repeats its value. Writing it again would
+            # undo a change made elsewhere during the drag.
+            if notify:
+                self._emit("volume_changed")
+            return
+        self._volume = level
         if self._muted and self._volume > 0:
             self._muted = False
         debug_volume_trace(
@@ -1868,6 +1883,26 @@ class PlayerService:
         if self._muted and level > 0:
             self._muted = False
         self._emit("volume_changed")
+
+    def _adopt_output_volume(self) -> None:
+        """Show the level of a newly selected output, without writing to it."""
+        controller = self._volume_controller
+        if not self._device_volume or controller is None:
+            return
+        try:
+            level = controller.get_level()
+        except OSError:
+            log.warning("Could not read the new output's volume", exc_info=True)
+            self._report_next_device_level()
+            return
+        self._volume = max(0.0, min(1.0, level))
+        self._muted = False
+        self._emit("volume_changed")
+
+    def _report_next_device_level(self) -> None:
+        report = getattr(self._volume_controller, "report_next_level", None)
+        if callable(report):
+            report()
 
     def _set_device_volume_sync(self, level: float) -> None:
         """Blocking device-volume write (mode transitions); echo-suppressed."""
@@ -1955,6 +1990,7 @@ class PlayerService:
             return
         if cfg.remote_output_id == endpoint_id:
             return
+        self._volume_apply.cancel()
         self._release_exclusive_session()
         cfg.remote_output_id = endpoint_id
         self._config_manager.save()
@@ -1965,11 +2001,13 @@ class PlayerService:
 
     def _leave_remote_output(self) -> None:
         """Return to the saved local sink after the remote output is deselected."""
+        self._volume_apply.cancel()
         self._config_manager.config.remote_output_id = None
         self._config_manager.save()
         self._reset_output_dependent_state()
         self._rebuild_engine_for_output_change()
         self._apply_engine_volume_policy()
+        self._adopt_output_volume()
         self._emit("playback_changed", "volume_changed")
 
     def set_output_sink(self, endpoint_id: str) -> None:
@@ -1978,6 +2016,7 @@ class PlayerService:
             return
         if self._volume_controller is None:
             return
+        self._volume_apply.cancel()
         self._release_exclusive_session()
         self._config_manager.config.remote_output_id = None
         self._volume_controller.set_active_endpoint(endpoint_id)
@@ -1988,6 +2027,7 @@ class PlayerService:
         self._reset_output_dependent_state()
         self._rebuild_engine_for_output_change()
         self._apply_engine_volume_policy()
+        self._adopt_output_volume()
         self._emit("playback_changed")
 
     def _reset_output_dependent_state(self) -> None:
