@@ -22,6 +22,9 @@ While a network output is active:
   the slider is hidden and the level is set on the endpoint. See
   [Volume](#volume). The keyboard volume keys handled by GNOME still change
   this computer's output, not the network output.
+- An endpoint with a fixed level can get a slider with MPD's
+  [software volume](#software-volume-for-a-fixed-level-endpoint), set up on the
+  MPD computer.
 - Tunes does not claim bit-perfect playback; the playback note says "via MPD
   (name)".
 - Files from the local library are handed to MPD as `http://` URLs served by
@@ -133,18 +136,26 @@ has a mixer control.
 
 - A DAC with a fixed output level, and a level set elsewhere: `none`.
 - A DAC with a fixed output level, and volume control wanted in Tunes:
-  `software`.
+  [`software`](#software-volume-for-a-fixed-level-endpoint).
 - A sound card or DAC whose own volume control works: `hardware`.
 - A preamplifier, amplifier or DSP that should follow the slider: `null`, with a
   program that passes the level on.
 
-### Software volume
+### Software volume for a fixed-level endpoint
 
-Change one line of the `audio_output` block:
+An endpoint without volume control of its own, such as a DAC with a fixed output
+level, shows no slider in Tunes with `mixer_type "none"`. Tunes cannot add
+software volume itself: MPD decodes the audio, and Tunes cannot change MPD's
+settings.
+
+To get volume control, enable MPD's software volume with one line in the
+`audio_output` block of `mpd.conf`:
 
 ```
         mixer_type      "software"
 ```
+
+Then [restart MPD](#apply-and-check). The Tunes slider appears.
 
 At 100% the audio is the same as with `none`: 24-bit and 32-bit samples pass
 through unchanged, and 16-bit samples are widened to 24-bit with the same
