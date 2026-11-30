@@ -2,8 +2,8 @@
 
 Tunes can play through an MPD server on another computer. Tunes keeps the library
 and the queue, and sends MPD one track at a time. MPD decodes and plays on that
-computer. The DAC, any DSP, and the volume behind MPD are set up there. Tunes
-does not configure them.
+computer. The DAC and any DSP behind MPD are set up there. Tunes does not
+configure them.
 
 ## In Tunes
 
@@ -17,9 +17,13 @@ device again leaves the servers in the list.
 
 While a network output is active:
 
-- The Tunes volume slider, volume keys, and MPRIS volume do nothing. Set the
-  level on the endpoint. Tunes does not claim bit-perfect playback; the playback
-  note says "via MPD (name)".
+- The Tunes volume slider, volume keys, and MPRIS volume set MPD's volume when
+  MPD has a mixer, and follow changes made by other MPD clients. Without a mixer
+  the slider is hidden and the level is set on the endpoint. See
+  [Volume](#volume). The keyboard volume keys handled by GNOME still change
+  this computer's output, not the network output.
+- Tunes does not claim bit-perfect playback; the playback note says "via MPD
+  (name)".
 - Files from the local library are handed to MPD as `http://` URLs served by
   Tunes. The MPD computer must be able to connect back to this one. Qobuz and
   TIDAL URLs are fetched by MPD itself.
@@ -43,8 +47,8 @@ in use. If nothing is listening, or the socket is bound to localhost only, set
 `hw:CARD=DAC,DEV=0`. A card number such as `hw:0,0` can point at a different
 card after a reboot.
 
-**Volume.** If a knob outside MPD sets the level, MPD's mixer is `none`.
-`replaygain` stays `"off"`.
+**Volume.** The `mixer_type` of the output decides whether Tunes can set the
+level. See [Volume](#volume). `replaygain` stays `"off"`.
 
 **Sharing the device.** A device with one playback subdevice can be open for
 only one program. MPD closes it on pause when `close_on_pause` is `"yes"`,
@@ -110,6 +114,121 @@ resampler {
 
 Change the device, rate, and bit depth to the format that path actually
 accepts.
+
+## Volume
+
+Tunes uses MPD's own volume. Which kind that is, is set on the MPD computer with
+`mixer_type` in the `audio_output` block. Tunes cannot change it, and it cannot
+tell the kinds apart.
+
+| `mixer_type` | Tunes slider | What changes | Audio samples |
+|---|---|---|---|
+| `none` | hidden | nothing | unchanged |
+| `software` | shown | MPD scales the audio | unchanged only at 100% |
+| `hardware` | shown | the sound card's mixer control | not changed by MPD |
+| `null` | shown | only a number stored in MPD | unchanged |
+
+Set it explicitly. Without the line, MPD uses `hardware` for an ALSA output that
+has a mixer control.
+
+- A DAC with a fixed output level, and a level set elsewhere: `none`.
+- A DAC with a fixed output level, and volume control wanted in Tunes:
+  `software`.
+- A sound card or DAC whose own volume control works: `hardware`.
+- A preamplifier, amplifier or DSP that should follow the slider: `null`, with a
+  program that passes the level on.
+
+### Software volume
+
+Change one line of the `audio_output` block:
+
+```
+        mixer_type      "software"
+```
+
+At 100% the audio is the same as with `none`: 24-bit and 32-bit samples pass
+through unchanged, and 16-bit samples are widened to 24-bit with the same
+values. Below 100% MPD changes the samples. The level can only go down from
+there, so software volume is never louder than `none`.
+
+The scale is not linear. 75% is about -9 dB, 50% about -18 dB, and 25% about
+-30 dB.
+
+MPD remembers the software volume in its state file. After a change to
+`software`, the output can start at an earlier, lower level.
+
+Tunes has no separate setting that holds a network output at 100%. Leave the
+slider at the top for unchanged audio, or use `none`.
+
+### Hardware volume
+
+**Check the level first.** 100% is the maximum of the card's control, which can
+be much louder than its current setting. List the controls and the current
+level:
+
+```bash
+amixer -c DAC scontrols
+amixer -c DAC sget PCM
+```
+
+Some USB DACs offer a control that has no effect on the output. While music
+plays, turn it down by 10 dB and listen:
+
+```bash
+amixer -c DAC sset PCM 10dB-
+```
+
+`10dB+` turns it back up. If the loudness stays the same, do not use
+`hardware`. If it gets quieter, configure the control:
+
+```
+        mixer_type      "hardware"
+        mixer_device    "hw:CARD=DAC"
+        mixer_control   "PCM"
+```
+
+Use the card id and control name that `amixer` shows. Other programs that use
+the same control, such as another player on that computer, share this level.
+
+### External volume
+
+With `null`, MPD accepts and reports a volume and leaves the audio alone. A
+program on the MPD computer waits for MPD's `mixer` events, reads the volume,
+and sets the level on the other device. Tunes does not include such a program.
+Without it, the slider has no audible effect.
+
+### Apply and check
+
+Restart MPD after a change to `mpd.conf`. This stops playback.
+
+```bash
+sudo systemctl restart mpd
+```
+
+Settings → Audio → **Test connection** says whether Tunes can control the
+server's volume. From any computer on the network, this reads the level (no
+`volume` line, or `-1`, means there is none):
+
+```bash
+printf 'status\nclose\n' | nc HOST 6600 | grep -E '^(volume|state)'
+```
+
+This sets it, and the Tunes slider should follow:
+
+```bash
+printf 'setvol 50\nclose\n' | nc HOST 6600
+```
+
+### Known limits
+
+- A network output stays at 0 if Tunes quits or switches output while muted.
+  Later Tunes shows it as volume 0, not as muted.
+- MPD's PulseAudio mixer reports a volume only while its output is open, so the
+  slider can appear and disappear with playback.
+- If you drag the slider while another client changes the volume, the slider
+  level wins when you move it again.
+- A server that refuses `setvol` (for example one that requires a password)
+  cannot be controlled.
 
 ## Check
 

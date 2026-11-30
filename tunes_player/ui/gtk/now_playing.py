@@ -537,6 +537,9 @@ class NowPlayingBar(Gtk.Box):
         volume_visible = state.volume_mode != "fixed"
         self._volume_box.set_visible(volume_visible)
         self._controls_leading.set_hexpand(not volume_visible)
+        if not volume_visible and self._volume_dragging:
+            # A hidden slider may never see the release.
+            self._finish_volume_gesture(notify=False)
         if volume_visible and not self._volume_dragging and event in (
             None,
             "volume_changed",

@@ -45,6 +45,7 @@ _ISSUE_TRACKER_URL = "https://github.com/mbrennwa/tunes-player/issues"
 _VOLUME_MODE_SUBTITLES = {
     "hardware": "Device hardware volume control",
     "software": "Software volume control in Tunes",
+    "network": "Volume control on the network output",
     "fixed": "Volume fixed at 100%",
 }
 
@@ -117,7 +118,7 @@ class PreferencesWindow(Adw.PreferencesWindow):
             title="Network outputs",
             description=(
                 "Play to an MPD server on your network. The server decodes and "
-                "outputs the audio; set its volume and output on that device."
+                "outputs the audio. Tunes controls its volume when MPD has a mixer."
             ),
         )
         self._network_rows: list[Adw.ActionRow] = []
@@ -712,7 +713,11 @@ class PreferencesWindow(Adw.PreferencesWindow):
         remote = self._service.remote_output_active()
         row.set_sensitive(not remote)
         if remote:
-            row.set_subtitle("Volume is set on the network output")
+            row.set_subtitle(
+                _VOLUME_MODE_SUBTITLES["network"]
+                if state.volume_mode == "network"
+                else "No volume control available from the network output"
+            )
         else:
             row.set_subtitle(_VOLUME_MODE_SUBTITLES[state.volume_mode])
         self._updating_volume_control = True
@@ -868,8 +873,12 @@ class PreferencesWindow(Adw.PreferencesWindow):
 
             def worker() -> None:
                 try:
-                    version = probe_mpd(output.host, output.port)
-                    message = f"Connected (MPD {version})."
+                    version, volume = probe_mpd(output.host, output.port)
+                    message = f"Connected (MPD {version}). " + (
+                        "Tunes can control its volume."
+                        if volume
+                        else "Its volume is fixed."
+                    )
                 except MpdError as exc:
                     message = str(exc)
 

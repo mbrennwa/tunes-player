@@ -90,7 +90,9 @@ class ClientTests(unittest.TestCase):
             client.connect()
 
     def test_probe_returns_version(self) -> None:
-        self.assertEqual(probe_mpd(self.server.host, self.server.port), "0.23.12")
+        self.assertEqual(
+            probe_mpd(self.server.host, self.server.port)[0], "0.23.12"
+        )
 
     def test_probe_fails_for_non_mpd_server(self) -> None:
         import socketserver
