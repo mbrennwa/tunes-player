@@ -7,6 +7,8 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 LOCAL_ART_PREFIX = "tunes://art/local/"
+# Keep in step with _extension_for_mime.
+_CACHE_EXTENSIONS = (".jpg", ".png", ".webp", ".gif")
 
 
 def local_art_uri(album_id: str) -> str:
@@ -34,12 +36,16 @@ def art_cache_path(data_dir: Path, album_id: str, mime_type: str) -> Path:
     return data_dir / "art" / f"{art_cache_key(album_id)}{ext}"
 
 
-def find_cached_art_path(data_dir: Path, album_id: str) -> Path | None:
+def cached_art_candidates(data_dir: Path, album_id: str) -> tuple[Path, ...]:
+    """Every path :func:`art_cache_path` can produce for *album_id*."""
     art_dir = data_dir / "art"
-    if not art_dir.is_dir():
-        return None
-    prefix = art_cache_key(album_id)
-    for path in art_dir.glob(f"{prefix}.*"):
+    key = art_cache_key(album_id)
+    return tuple(art_dir / f"{key}{ext}" for ext in _CACHE_EXTENSIONS)
+
+
+def find_cached_art_path(data_dir: Path, album_id: str) -> Path | None:
+    # Probe the known names: listing the directory costs more as the library grows.
+    for path in cached_art_candidates(data_dir, album_id):
         if path.is_file():
             return path
     return None

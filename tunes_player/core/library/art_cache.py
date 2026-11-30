@@ -5,7 +5,13 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from tunes_player.core.art import art_cache_path, find_cached_art_path, local_art_uri
+from tunes_player.core.art import (
+    art_cache_path,
+    cached_art_candidates,
+    find_cached_art_path,
+    local_art_uri,
+)
+from tunes_player.core.atomic_write import atomic_write_bytes
 
 
 def extract_embedded_art(path: Path) -> tuple[bytes, str] | None:
@@ -36,10 +42,11 @@ def upsert_album_art(
 ) -> None:
     target = art_cache_path(data_dir, album_id, mime_type)
     target.parent.mkdir(parents=True, exist_ok=True)
-    existing = find_cached_art_path(data_dir, album_id)
-    if existing is not None and existing != target:
-        existing.unlink(missing_ok=True)
-    target.write_bytes(art_data)
+    # The UI may read while we write: replace the file first, then drop old formats.
+    atomic_write_bytes(target, art_data)
+    for stale in cached_art_candidates(data_dir, album_id):
+        if stale != target:
+            stale.unlink(missing_ok=True)
     connection.execute(
         """
         INSERT INTO album_art(album_id, art_uri, mime_type, updated_at)

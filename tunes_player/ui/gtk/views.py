@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
+from functools import partial
 
 import gi
 
@@ -23,13 +25,19 @@ from tunes_player.core.services import PlayerService
 from tunes_player.ui.gtk.release_grid import (
     RELEASE_GRID_SPACING,
     RELEASE_GRID_VIEW_MARGIN,
+    RELEASE_TILE_MAX_EDGE,
     release_grid_content_inner_width,
     release_grid_layout,
     release_grid_min_content_width,
     release_grid_resolve_inner_width,
     release_grid_visible_card_indices,
 )
-from tunes_player.ui.gtk.art import ArtLoader
+from tunes_player.ui.gtk.art import (
+    ART_PRIORITY_PREFETCH,
+    ART_PRIORITY_VISIBLE,
+    ArtLoader,
+    attach_art_picture,
+)
 from tunes_player.ui.gtk.save_to_disk_menu import (
     attach_release_context_menu,
     attach_track_save_menu,
@@ -44,7 +52,8 @@ from tunes_player.ui.gtk.util import (
     tracks_have_mixed_artists,
 )
 
-_RELEASE_TILE_ART_PIXELS_SMALL = 384
+# Wait before a tile whose cover failed to load asks again.
+_ART_RETRY_COOLDOWN_SEC = 60.0
 _ALBUM_DETAIL_ART_MIN = 220
 _RELEASE_TILE_DEFAULT_EDGE = 200
 _RELEASE_ART_PLAY_SIZE_RATIO = 0.30
@@ -202,7 +211,7 @@ class ReleaseGridView(Gtk.ScrolledWindow):
         self._root_width_notify_id = 0
         self._art_loader = art_loader
         self._art_sync_pending = False
-        self._vadjustment_notify_id = 0
+        self._vadjustment_handler_ids: list[int] = []
 
         if not releases:
             label = Gtk.Label(
@@ -278,7 +287,8 @@ class ReleaseGridView(Gtk.ScrolledWindow):
 
     def _sync_visible_art_now(self) -> None:
         grid = getattr(self, "_tile_grid", None)
-        if grid is None:
+        # A replaced view may still be adding tiles; it must not request covers.
+        if grid is None or not self.get_mapped():
             return
         vadj = self.get_vadjustment()
         if vadj is None:
@@ -287,12 +297,13 @@ class ReleaseGridView(Gtk.ScrolledWindow):
 
     def _bind_scroll_adjustment(self) -> None:
         vadj = self.get_vadjustment()
-        if vadj is None or self._vadjustment_notify_id:
+        if vadj is None or self._vadjustment_handler_ids:
             return
-        self._vadjustment_notify_id = vadj.connect(
-            "value-changed",
-            self._on_scroll_changed,
-        )
+        # "changed" covers a taller viewport, which exposes tiles without scrolling.
+        self._vadjustment_handler_ids = [
+            vadj.connect(signal, self._on_scroll_changed)
+            for signal in ("value-changed", "changed")
+        ]
 
     def _on_scroll_changed(self, *_args: object) -> None:
         self._schedule_visible_art_sync()
@@ -307,7 +318,6 @@ class ReleaseGridView(Gtk.ScrolledWindow):
         art_loader: ArtLoader | None = None,
         start: int = 0,
         batch_size: int = 24,
-        small: bool = False,
         populate_sync: bool = False,
     ) -> None:
         if populate_sync:
@@ -318,7 +328,6 @@ class ReleaseGridView(Gtk.ScrolledWindow):
                     on_play=lambda release_id=release.id: on_release_play(release_id),
                     on_artist_search=on_artist_search,
                     art_loader=art_loader,
-                    small=small,
                 )
             GLib.idle_add(grid._sync_layout_and_notify_idle)
             return
@@ -331,7 +340,6 @@ class ReleaseGridView(Gtk.ScrolledWindow):
                 on_play=lambda release_id=release.id: on_release_play(release_id),
                 on_artist_search=on_artist_search,
                 art_loader=art_loader,
-                small=small,
             )
 
         if end < len(releases):
@@ -346,7 +354,6 @@ class ReleaseGridView(Gtk.ScrolledWindow):
                 art_loader,
                 end,
                 batch_size,
-                small,
             )
             GLib.idle_add(grid._sync_layout_and_notify_idle)
         else:
@@ -391,11 +398,11 @@ class ReleaseGridView(Gtk.ScrolledWindow):
             if root is not None:
                 root.disconnect(self._root_width_notify_id)
             self._root_width_notify_id = 0
-        if self._vadjustment_notify_id:
-            vadj = self.get_vadjustment()
-            if vadj is not None:
-                vadj.disconnect(self._vadjustment_notify_id)
-            self._vadjustment_notify_id = 0
+        vadj = self.get_vadjustment()
+        if vadj is not None:
+            for handler_id in self._vadjustment_handler_ids:
+                vadj.disconnect(handler_id)
+        self._vadjustment_handler_ids = []
 
     def _on_viewport_width_changed(self, *_args: object) -> None:
         grid = getattr(self, "_tile_grid", None)
@@ -830,9 +837,12 @@ class ReleaseTileGrid(Gtk.Box):
         self._layout_key: tuple[int, int, int, int] | None = None
         self._in_relayout = False
         self._tick_callback_id = 0
+        self._pending_art: set[Gtk.Widget] = set()
+        self._art_retry_id = 0
         self.connect("map", self._on_map)
         self.connect("unmap", self._on_unmap)
         self.connect("notify::width", self._on_width_changed)
+        self.connect("notify::scale-factor", self._on_scale_factor_changed)
 
     def _on_map(self, *_args: object) -> None:
         if not self._tick_callback_id:
@@ -876,6 +886,11 @@ class ReleaseTileGrid(Gtk.Box):
         if self._tick_callback_id:
             self.remove_tick_callback(self._tick_callback_id)
             self._tick_callback_id = 0
+        self.cancel_art()
+
+    def _on_scale_factor_changed(self, *_args: object) -> None:
+        if self._on_layout_changed is not None:
+            self._on_layout_changed()
 
     def _on_tick(self, _widget: Gtk.Widget, _frame_clock: object) -> bool:
         if self._in_relayout or not self._cards:
@@ -897,7 +912,6 @@ class ReleaseTileGrid(Gtk.Box):
         on_play: Callable[[], None],
         on_artist_search: Callable[[str], None] | None = None,
         art_loader: ArtLoader | None,
-        small: bool = False,
     ) -> None:
         if art_loader is not None:
             self._art_loader = art_loader
@@ -905,12 +919,8 @@ class ReleaseTileGrid(Gtk.Box):
             release,
             on_play=on_play,
             on_artist_search=on_artist_search,
-            art_loader=art_loader,
-            small=small,
             edge=self._tile_edge,
-            load_art=False,
         )
-        setattr(card, "_tunes_art_small", small)
         _attach_album_card_activate(card, on_activate)
         if self._service is not None:
             attach_release_context_menu(
@@ -1022,7 +1032,8 @@ class ReleaseTileGrid(Gtk.Box):
             if source != Source.LOCAL:
                 continue
             setattr(card, "_tunes_art_uri", art_by_id[release_id])
-            setattr(card, "_tunes_art_loaded_key", None)
+            # Ask again: the loader keeps the cover unless its file changed.
+            setattr(card, "_tunes_art_key", None)
 
     def sync_visible_art(self, scroll_y: float, viewport_height: float) -> None:
         if not self._cards or self._art_loader is None or viewport_height <= 0:
@@ -1032,36 +1043,97 @@ class ReleaseTileGrid(Gtk.Box):
         if columns < 1 or edge < 1:
             return
 
-        start, end = release_grid_visible_card_indices(
-            card_count=len(self._cards),
-            columns=columns,
-            tile_edge=edge,
-            scroll_y=scroll_y,
-            viewport_height=viewport_height,
-            margin_top=RELEASE_GRID_VIEW_MARGIN,
+        visible, wanted = (
+            range(
+                *release_grid_visible_card_indices(
+                    card_count=len(self._cards),
+                    columns=columns,
+                    tile_edge=edge,
+                    scroll_y=scroll_y,
+                    viewport_height=viewport_height,
+                    margin_top=RELEASE_GRID_VIEW_MARGIN,
+                    prefetch_rows=prefetch_rows,
+                )
+            )
+            for prefetch_rows in (0, 1)
         )
-        for index in range(start, end):
-            self._load_card_art(self._cards[index], edge)
+        wanted_cards = {self._cards[index] for index in wanted}
+        for card in self._pending_art - wanted_cards:
+            self._cancel_card_art(card)
+        # Visible tiles first, so that idle workers start with them.
+        for index in sorted(wanted, key=lambda index: index not in visible):
+            priority = ART_PRIORITY_VISIBLE if index in visible else ART_PRIORITY_PREFETCH
+            self._load_card_art(self._cards[index], priority)
 
-    def _load_card_art(self, card: Gtk.Widget, edge: int) -> None:
+    def _load_card_art(self, card: Gtk.Widget, priority: int) -> None:
         art_loader = self._art_loader
-        if art_loader is None:
+        picture = _find_art_picture(card)
+        if art_loader is None or picture is None:
             return
 
         raw_uri = getattr(card, "_tunes_art_uri", None)
         art_uri = raw_uri if isinstance(raw_uri, str) else None
-        small = bool(getattr(card, "_tunes_art_small", False))
-        load_pixels = edge if not small else min(edge, _RELEASE_TILE_ART_PIXELS_SMALL)
-        desired_key = (art_uri, load_pixels)
-        if getattr(card, "_tunes_art_loaded_key", None) == desired_key:
-            return
+        key = (art_uri, card.get_scale_factor())
+        if getattr(card, "_tunes_art_key", None) == key:
+            status = card._tunes_art_status
+            if status == "loaded":
+                return
+            if status == "pending":
+                art_loader.set_priority(picture, priority)
+                return
+            if time.monotonic() - card._tunes_art_failed_at < _ART_RETRY_COOLDOWN_SEC:
+                return
 
+        card._tunes_art_key = key
+        card._tunes_art_status = "pending"
+        self._pending_art.add(card)
+        art_loader.set_picture(
+            picture,
+            art_uri,
+            pixel_size=RELEASE_TILE_MAX_EDGE,
+            priority=priority,
+            on_done=partial(self._on_card_art_done, card),
+        )
+
+    def _on_card_art_done(self, card: Gtk.Widget, loaded: bool) -> None:
+        self._pending_art.discard(card)
+        card._tunes_art_status = "loaded" if loaded else "failed"
+        if loaded:
+            return
+        card._tunes_art_failed_at = time.monotonic()
+        if not self._art_retry_id:
+            self._art_retry_id = GLib.timeout_add(
+                int(_ART_RETRY_COOLDOWN_SEC * 1000),
+                self._retry_failed_art,
+            )
+
+    def _retry_failed_art(self) -> bool:
+        self._art_retry_id = 0
+        self._forget_failed_art()
+        if self._on_layout_changed is not None:
+            self._on_layout_changed()
+        return False
+
+    def _forget_failed_art(self) -> None:
+        for card in self._cards:
+            if getattr(card, "_tunes_art_status", None) == "failed":
+                card._tunes_art_key = None
+
+    def _cancel_card_art(self, card: Gtk.Widget) -> None:
+        self._pending_art.discard(card)
+        card._tunes_art_key = None
         picture = _find_art_picture(card)
-        if picture is None:
-            return
+        if self._art_loader is not None and picture is not None:
+            self._art_loader.cancel(picture)
 
-        setattr(card, "_tunes_art_loaded_key", desired_key)
-        art_loader.set_picture(picture, art_uri, pixel_size=load_pixels)
+    def cancel_art(self) -> None:
+        """Drop pending cover requests, e.g. when the grid leaves the screen."""
+        for card in list(self._pending_art):
+            self._cancel_card_art(card)
+        if self._art_retry_id:
+            GLib.source_remove(self._art_retry_id)
+            self._art_retry_id = 0
+        self._forget_failed_art()
 
     def _detach_cards(self) -> None:
         for card in self._cards:
@@ -1278,7 +1350,7 @@ def _square_art_with_play(
         art_loader.set_picture(art, release.art_uri, pixel_size=size)
     else:
         art.set_paintable(None)
-    overlay.set_child(art)
+    attach_art_picture(overlay, art)
 
     if on_play is not None:
         _attach_release_art_play(overlay, on_play=on_play, playable=playable, art_size=size)
@@ -1356,10 +1428,7 @@ def _release_card(
     *,
     on_play: Callable[[], None],
     on_artist_search: Callable[[str], None] | None = None,
-    small: bool = False,
-    art_loader: ArtLoader | None = None,
     edge: int = _RELEASE_TILE_DEFAULT_EDGE,
-    load_art: bool = False,
 ) -> Gtk.Widget:
     """Square tile: cover fills the cell; title/artist/source overlaid at the bottom."""
     shell = Gtk.Box()
@@ -1396,11 +1465,7 @@ def _release_card(
     picture.set_size_request(0, 0)
     picture.set_hexpand(False)
     picture.set_vexpand(False)
-    overlay.set_child(picture)
-
-    load_pixels = edge if not small else min(edge, _RELEASE_TILE_ART_PIXELS_SMALL)
-    if art_loader is not None and load_art:
-        art_loader.set_picture(picture, release.art_uri, pixel_size=load_pixels)
+    attach_art_picture(overlay, picture)
 
     _attach_release_art_play(
         overlay,

@@ -22,7 +22,7 @@ class ReleaseGridArtRefreshTests(unittest.TestCase):
             source=Source.QOBUZ,
             art_uri=streaming_uri,
         )
-        card = _release_card(release, on_play=lambda: None, art_loader=None, load_art=False)
+        card = _release_card(release, on_play=lambda: None)
         self.grid._cards = [card]
 
         self.grid.refresh_card_art_uris({release.id: None})
@@ -37,7 +37,7 @@ class ReleaseGridArtRefreshTests(unittest.TestCase):
             source=Source.LOCAL,
             art_uri=None,
         )
-        card = _release_card(release, on_play=lambda: None, art_loader=None, load_art=False)
+        card = _release_card(release, on_play=lambda: None)
         self.grid._cards = [card]
         new_uri = local_art_uri(release.id)
 

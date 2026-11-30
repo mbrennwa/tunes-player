@@ -110,7 +110,10 @@ class TunesWindow(Adw.ApplicationWindow):
     def __init__(self, *, application: Adw.Application, service: PlayerService) -> None:
         super().__init__(application=application, title=_APP_WINDOW_TITLE)
         self._service = service
-        self._art_loader = ArtLoader(service.config.data_dir)
+        self._art_loader = ArtLoader(
+            service.config.data_dir,
+            thumbnail_dir=service.config.cache_dir / "art-thumbnails",
+        )
         self._shell_state = self._load_initial_shell_state()
         self._load_token = 0
         self._persist_timeout_id = 0
