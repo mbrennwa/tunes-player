@@ -443,8 +443,8 @@ preferences) so users know bit-perfect status is intact.
 (`platform/linux/audio.py`, Settings → Audio → Output device). See [Volume control](#volume-control-requirement).
 
 **Also today:** a **network MPD** output (see [Remote MPD endpoints](#remote-mpd-endpoints)).
-It is a different kind of output: the remote host decodes, so no local sink, volume
-or bit-perfect handling applies.
+It is a different kind of output: the remote host decodes, so no local sink or
+bit-perfect handling applies, and the volume is MPD's own.
 
 Other networked output (UPnP/DLNA renderers, AES67/Dante) is not implemented. Design
 notes are in [GitHub issue #60](https://github.com/mbrennwa/tunes-player/issues/60).
@@ -473,8 +473,13 @@ Tidal / Qobuz URLs ◄──────────────── MPD   (fe
   MPD queue** (Tunes owns the queue, one track at a time, replace loads like
   `MpvEngine`) and mirrors MPD state back as the usual engine events by polling
   `status`. A natural end of track is MPD going to `stop` without an error.
-- **Volume is fixed** (the existing `fixed` volume mode): the slider, volume keys and
-  MPRIS volume do nothing for a remote output. Set the level on the endpoint.
+- **Volume is MPD's** (#190): `RemoteMpdVolume` (`core/playback/mpd_volume.py`) keeps
+  its own connection for the selected output, separate from playback. It waits in
+  `idle mixer output player` and sends `setvol` with the latest level only. Volume
+  mode is `network` while MPD reports a volume, otherwise `fixed`. Tunes never writes
+  a level on connect, reconnect or output switch, never replays one after a lost
+  connection, and keeps the local level to restore when leaving the network output.
+  `MpdEngine.set_volume` stays a no-op.
 - **No bit-perfect claim.** The playback note reads "via MPD (name)".
 - The mpv-only machinery (output profile, exclusive device access, ALSA recovery, the
   playback health monitor) is skipped while a remote output is active.
@@ -501,15 +506,16 @@ Tidal / Qobuz URLs ◄──────────────── MPD   (fe
   gets that single format, and MPD's resampler converts to it. A list of concrete
   rates is not a menu of rates: an entry is used only on an exact match, and
   otherwise MPD falls back to the first entry. See [remote-mpd.md](remote-mpd.md).
-- **MPD's own mixer** should be `none` when the level is controlled elsewhere.
+- **MPD's own mixer** decides volume control: `none` keeps it fixed, `null` passes a
+  level to the endpoint without changing the audio.
 
 **Notes kept open**
 
 1. *Bit-perfect and sample rate.* A downstream chain that only accepts a fixed rate
    means conversion before it. If that chain later follows the source rate, the
    endpoint-side conversion can go away and MPD can receive native rates.
-2. *Volume.* Level control on the endpoint (for example through a DSP's own API) is
-   deferred; it needs a decision on remote access and authentication.
+2. *Volume.* Tunes speaks only MPD's volume. Driving a DSP behind it is the endpoint's
+   job, for example a bridge reading MPD's `null` mixer.
 3. *Busy handling.* A busy output is a normal, user-visible case, not a fault.
 
 ### Media keys (requirement)

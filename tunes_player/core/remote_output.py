@@ -38,7 +38,7 @@ class RemoteMpdOutput:
         return f"{self.host}:{self.port}"
 
     def to_endpoint(self) -> VolumeEndpoint:
-        """Output-list entry; remote outputs never offer Tunes volume control."""
+        """Output-list entry for Settings → Output device."""
         return VolumeEndpoint(
             id=self.id,
             name=self.name,

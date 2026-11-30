@@ -2,8 +2,8 @@
 
 Tunes can play through an MPD server on another computer. Tunes keeps the library
 and the queue, and sends MPD one track at a time. MPD decodes and plays on that
-computer. The DAC, any DSP, and the volume behind MPD are set up there. Tunes
-does not configure them.
+computer. The DAC and any DSP behind MPD are set up there. Tunes does not
+configure them.
 
 ## In Tunes
 
@@ -17,9 +17,13 @@ device again leaves the servers in the list.
 
 While a network output is active:
 
-- The Tunes volume slider, volume keys, and MPRIS volume do nothing. Set the
-  level on the endpoint. Tunes does not claim bit-perfect playback; the playback
-  note says "via MPD (name)".
+- The Tunes volume slider, volume keys, and MPRIS volume set MPD's volume when
+  MPD has a mixer, and follow changes made by other MPD clients. Without a mixer
+  the slider is hidden and the level is set on the endpoint. See **Volume**
+  below. The keyboard volume keys handled by GNOME still change this computer's
+  output, not the network output.
+- Tunes does not claim bit-perfect playback; the playback note says "via MPD
+  (name)".
 - Files from the local library are handed to MPD as `http://` URLs served by
   Tunes. The MPD computer must be able to connect back to this one. Qobuz and
   TIDAL URLs are fetched by MPD itself.
@@ -43,8 +47,28 @@ in use. If nothing is listening, or the socket is bound to localhost only, set
 `hw:CARD=DAC,DEV=0`. A card number such as `hw:0,0` can point at a different
 card after a reboot.
 
-**Volume.** If a knob outside MPD sets the level, MPD's mixer is `none`.
+**Volume.** The `mixer_type` of the output decides what Tunes can do:
+
+- `hardware` (the default for an ALSA output) or `software`: Tunes sets MPD's
+  volume. A software mixer changes the samples.
+- `null`: Tunes sets a volume that MPD stores without changing the audio. A
+  program on the MPD computer can read it and drive an external level, for
+  example a DSP's main fader.
+- `none`: no volume. The Tunes slider stays hidden. Use this when a knob
+  outside MPD sets the level.
+
 `replaygain` stays `"off"`.
+
+Known limits:
+
+- A network output stays at 0 if Tunes quits or switches output while muted.
+  Later Tunes shows it as volume 0, not as muted.
+- MPD's PulseAudio mixer reports a volume only while its output is open, so the
+  slider can appear and disappear with playback.
+- If you drag the slider while another client changes the volume, the slider
+  level wins when you move it again.
+- A server that refuses `setvol` (for example one that requires a password)
+  cannot be controlled.
 
 **Sharing the device.** A device with one playback subdevice can be open for
 only one program. MPD closes it on pause when `close_on_pause` is `"yes"`,
@@ -123,3 +147,6 @@ cat /proc/asound/cardN/pcm0p/sub0/hw_params
 For a DAC in the first setup, a 96 kHz file shows `rate: 96000` and
 `format: S32_LE`. After stop, the subdevice status is `closed`. With
 `mixer_type "none"`, the ALSA mixer value is the same as before playback.
+
+Settings → Audio → **Test connection** also says whether Tunes can control the
+server's volume.

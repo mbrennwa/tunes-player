@@ -8,10 +8,13 @@ Only the commands Tunes needs are wrapped here.
 
 from __future__ import annotations
 
+import os
 import re
+import select
 import socket
 import threading
-from collections.abc import Iterable
+import time
+from collections.abc import Iterable, Sequence
 
 DEFAULT_TIMEOUT_SEC = 5.0
 # Connecting to a dead host should fail fast: engine creation can run on the UI thread.
@@ -49,6 +52,22 @@ def quote_argument(value: object) -> str:
 
 def format_command(name: str, *args: object) -> str:
     return " ".join([name, *(quote_argument(arg) for arg in args)])
+
+
+def _reply_line(text: str, pairs: list[tuple[str, str]], command: str) -> bool:
+    """Add one reply line to ``pairs``; True at the closing ``OK``."""
+    if text == "OK":
+        return True
+    if text.startswith("ACK"):
+        match = _ACK.match(text)
+        if match is None:
+            raise MpdCommandError(0, command, text)
+        raise MpdCommandError(int(match["code"]), match["command"], match["message"])
+    key, sep, value = text.partition(": ")
+    if not sep:
+        key, _, value = text.partition(":")
+    pairs.append((key.strip().casefold(), value))
+    return False
 
 
 class MpdClient:
@@ -141,21 +160,10 @@ class MpdClient:
             self.close()
             raise MpdConnectionError(f"MPD connection error: {exc}") from exc
         pairs: list[tuple[str, str]] = []
-        while True:
-            text = self._readline()
-            if text == "OK":
-                return pairs
-            if text.startswith("ACK"):
-                match = _ACK.match(text)
-                if match is None:
-                    raise MpdCommandError(0, line.split(" ", 1)[0], text)
-                raise MpdCommandError(
-                    int(match["code"]), match["command"], match["message"]
-                )
-            key, sep, value = text.partition(": ")
-            if not sep:
-                key, _, value = text.partition(":")
-            pairs.append((key.strip().casefold(), value))
+        command = line.split(" ", 1)[0]
+        while not _reply_line(self._readline(), pairs, command):
+            pass
+        return pairs
 
     def command(self, name: str, *args: object) -> list[tuple[str, str]]:
         """Run one command; reconnect once if the connection was dropped."""
@@ -237,6 +245,15 @@ def parse_status_time(status: dict[str, str]) -> tuple[float, float | None]:
     return (elapsed if elapsed is not None else 0.0), duration
 
 
+def parse_status_volume(status: dict[str, str]) -> int | None:
+    """MPD volume 0–100, or None when the server reports no mixer."""
+    try:
+        volume = int(status.get("volume", ""))
+    except ValueError:
+        return None
+    return volume if 0 <= volume <= 100 else None
+
+
 def _float_or_none(value: str | None) -> float | None:
     if value is None or value == "":
         return None
@@ -246,15 +263,197 @@ def _float_or_none(value: str | None) -> float | None:
         return None
 
 
-def probe_mpd(host: str, port: int, *, timeout: float = CONNECT_TIMEOUT_SEC) -> str:
-    """Connect, ping and disconnect; return the MPD protocol version.
+def probe_mpd(
+    host: str, port: int, *, timeout: float = CONNECT_TIMEOUT_SEC
+) -> tuple[str, bool]:
+    """Return the protocol version and whether the server offers volume control.
 
     Raises :class:`MpdError` when the server is unreachable or not MPD.
     """
     client = MpdClient(host, port, timeout=timeout)
     try:
         client.connect()
-        client.ping()
-        return client.protocol_version or "unknown"
+        volume = parse_status_volume(client.status())
+        return client.protocol_version or "unknown", volume is not None
     finally:
         client.close()
+
+
+class MpdIdleConnection:
+    """One MPD connection for a worker that waits in ``idle`` (#190).
+
+    Unlike :class:`MpdClient` it never resends a command after a connection
+    error, :meth:`wake` interrupts a wait, and :meth:`close` works from any
+    thread without waiting for a blocked read. Only one thread uses it.
+    """
+
+    def __init__(
+        self, host: str, port: int, *, timeout: float = DEFAULT_TIMEOUT_SEC
+    ) -> None:
+        self.host = host
+        self.port = port
+        self._timeout = timeout
+        self._sock: socket.socket | None = None
+        self._buffer = bytearray()
+        self._closed = False
+        self._fd_lock = threading.Lock()
+        self._released = False
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        self.protocol_version: str | None = None
+
+    def connect(self) -> None:
+        if self._closed:
+            raise MpdConnectionError("Connection closed")
+        try:
+            sock = socket.create_connection(
+                (self.host, self.port),
+                timeout=min(self._timeout, CONNECT_TIMEOUT_SEC),
+            )
+        except OSError as exc:
+            raise MpdConnectionError(
+                f"Could not connect to MPD at {self.host}:{self.port}: {exc}"
+            ) from exc
+        self._sock = sock
+        if self._closed:
+            self._shutdown()
+        greeting = self._readline(self._deadline())
+        if not greeting.startswith("OK MPD"):
+            raise MpdConnectionError(
+                f"{self.host}:{self.port} is not an MPD server (greeting: {greeting!r})"
+            )
+        parts = greeting.split(" ", 2)
+        self.protocol_version = parts[2] if len(parts) > 2 else None
+
+    def command(self, name: str, *args: object) -> list[tuple[str, str]]:
+        """Run one command. A connection error is raised, never retried."""
+        self._send(format_command(name, *args))
+        return self._read_reply(name, self._deadline())
+
+    def command_dict(self, name: str, *args: object) -> dict[str, str]:
+        return dict(self.command(name, *args))
+
+    def idle(self, subsystems: Sequence[str], *, timeout: float) -> list[str]:
+        """Wait for a change, :meth:`wake` or ``timeout``; return changed subsystems."""
+        self._send(format_command("idle", *subsystems))
+        sock = self._require_socket()
+        if b"\n" in self._buffer:
+            interrupted = False
+        else:
+            try:
+                ready, _, _ = select.select(
+                    [sock, self._wake_r], [], [], max(0.0, timeout)
+                )
+            except (OSError, ValueError) as exc:
+                raise MpdConnectionError(f"MPD connection error: {exc}") from exc
+            interrupted = sock not in ready
+        self._drain_wake()
+        if self._closed:
+            raise MpdConnectionError("Connection closed")
+        if interrupted:
+            # MPD ignores noidle when it has already answered, so exactly one
+            # reply follows either way.
+            self._send("noidle")
+        pairs = self._read_reply("idle", self._deadline())
+        return [value for key, value in pairs if key == "changed"]
+
+    def wake(self) -> None:
+        """Interrupt a running or the next :meth:`idle`."""
+        with self._fd_lock:
+            if self._released:
+                return
+            try:
+                os.write(self._wake_w, b"\0")
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        """Abort from any thread; the owning thread then gets a connection error."""
+        self._closed = True
+        self._shutdown()
+        self.wake()
+
+    def release(self) -> None:
+        """Free the socket and wake pipe (owning thread, after use)."""
+        self._closed = True
+        with self._fd_lock:
+            if self._released:
+                return
+            self._released = True
+            for fd in (self._wake_r, self._wake_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    # -- internals -----------------------------------------------------
+
+    def _deadline(self) -> float:
+        return time.monotonic() + self._timeout
+
+    def _require_socket(self) -> socket.socket:
+        sock = self._sock
+        if sock is None or self._closed:
+            raise MpdConnectionError("Not connected to MPD")
+        return sock
+
+    def _shutdown(self) -> None:
+        sock = self._sock
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _drain_wake(self) -> None:
+        with self._fd_lock:
+            if self._released:
+                return
+            try:
+                while os.read(self._wake_r, 64):
+                    pass
+            except OSError:
+                pass
+
+    def _send(self, line: str) -> None:
+        sock = self._require_socket()
+        try:
+            sock.sendall(line.encode("utf-8") + b"\n")
+        except OSError as exc:
+            raise MpdConnectionError(f"MPD connection error: {exc}") from exc
+
+    def _readline(self, deadline: float) -> str:
+        while True:
+            index = self._buffer.find(b"\n")
+            if index >= 0:
+                raw = bytes(self._buffer[:index])
+                del self._buffer[: index + 1]
+                return raw.decode("utf-8", errors="replace")
+            sock = self._require_socket()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise MpdConnectionError("MPD did not answer in time")
+            try:
+                ready, _, _ = select.select([sock], [], [], remaining)
+                if not ready:
+                    continue
+                chunk = sock.recv(65536)
+            except (OSError, ValueError) as exc:
+                raise MpdConnectionError(f"MPD connection error: {exc}") from exc
+            if not chunk:
+                raise MpdConnectionError("MPD closed the connection")
+            self._buffer.extend(chunk)
+
+    def _read_reply(self, command: str, deadline: float) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        while not _reply_line(self._readline(deadline), pairs, command):
+            pass
+        return pairs

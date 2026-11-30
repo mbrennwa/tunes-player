@@ -31,6 +31,29 @@ class PointerHoldTests(unittest.TestCase):
         self.assertEqual(calls, ["down", "up"])
 
 
+class HiddenVolumeSliderTests(unittest.TestCase):
+    def _sync(self, *, volume_mode: str, dragging: bool) -> MagicMock:
+        bar = MagicMock()
+        bar._volume_dragging = dragging
+        state = bar._service.get_playback_state.return_value
+        state.current_track = None
+        state.volume_mode = volume_mode
+        state.volume = 0.5
+        state.muted = False
+        NowPlayingBar._sync_from_service(bar, "volume_changed")
+        return bar
+
+    def test_hiding_a_held_slider_ends_the_drag(self) -> None:
+        bar = self._sync(volume_mode="fixed", dragging=True)
+
+        bar._finish_volume_gesture.assert_called_once_with(notify=False)
+
+    def test_a_visible_held_slider_keeps_the_drag(self) -> None:
+        bar = self._sync(volume_mode="network", dragging=True)
+
+        bar._finish_volume_gesture.assert_not_called()
+
+
 class SeekWhileHeldTests(unittest.TestCase):
     def _bar(self, *, seeking: bool) -> MagicMock:
         bar = MagicMock()

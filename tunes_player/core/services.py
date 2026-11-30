@@ -85,6 +85,7 @@ from tunes_player.core.remote_output import (
     RemoteTargetError,
     normalize_remote_output,
 )
+from tunes_player.core.playback.mpd_volume import RemoteMpdVolume
 from tunes_player.core.volume_apply import VolumeApplyCoordinator
 
 EventCallback = Callable[[str], None]
@@ -245,6 +246,9 @@ class PlayerService:
         self._listeners: list[EventCallback] = []
         self._volume = 0.72
         self._muted = False
+        # Network output volume (#190), see _sync_remote_volume().
+        self._remote_volume: RemoteMpdVolume | None = None
+        self._remote_volume_available = False
         self._allow_software_volume_fallback = (
             self._config_manager.config.allow_software_volume_fallback
         )
@@ -383,6 +387,9 @@ class PlayerService:
         self._release_external_playback_contention()
         if self._volume_mode() == "fixed":
             self._apply_fixed_mode_hardware_output(reset_app_volume=True)
+        # Level and mute state to restore when leaving a network output.
+        self._local_volume_state = (self._volume, False)
+        self._sync_remote_volume()
 
     def _release_external_playback_contention(self) -> None:
         device = self._mpv_audio_device()
@@ -1861,6 +1868,10 @@ class PlayerService:
 
     def begin_volume_gesture(self) -> None:
         """Ignore inbound stack volume while the UI slider is being dragged."""
+        remote = self._remote_volume
+        if remote is not None:
+            remote.begin_gesture()
+            return
         pause = getattr(self._volume_controller, "begin_volume_gesture", None)
         if callable(pause):
             pause()
@@ -1868,6 +1879,10 @@ class PlayerService:
 
     def end_volume_gesture(self) -> None:
         """Clear gesture suppress and flush any coalesced device-volume apply."""
+        remote = self._remote_volume
+        if remote is not None:
+            remote.end_gesture()
+            return
         self._volume_apply.end_gesture()
         resume = getattr(self._volume_controller, "end_volume_gesture", None)
         if callable(resume):
@@ -1875,17 +1890,31 @@ class PlayerService:
 
     def _apply_inbound_device_volume(self, level: float) -> None:
         """Main-thread update after coordinator filters suppress/gesture."""
-        if self._debug_volume_no_stack_sync:
+        if self._debug_volume_no_stack_sync or self.remote_output_active():
             return
-        if abs(self._volume - level) < 1e-4 and not (self._muted and level > 0):
+        self._take_reported_level(level)
+
+    def _take_reported_level(self, level: float) -> None:
+        """Adopt a level reported by the output; emit volume_changed if it changed.
+
+        While muted, a reported 0 is the mute itself and keeps the level to
+        restore; a level above 0 means it was unmuted elsewhere.
+        """
+        if self._muted:
+            if level <= 1e-4:
+                return
+            self._muted = False
+        elif abs(self._volume - level) < 1e-4:
             return
         self._volume = level
-        if self._muted and level > 0:
-            self._muted = False
         self._emit("volume_changed")
 
-    def _adopt_output_volume(self) -> None:
-        """Show the level of a newly selected output, without writing to it."""
+    def _adopt_output_volume(self, *, keep_mute: bool = False) -> None:
+        """Show the level of a newly selected output, without writing to it.
+
+        ``keep_mute``: back on the same local output, a device still at 0 under
+        an earlier mute keeps the level to restore.
+        """
         controller = self._volume_controller
         if not self._device_volume or controller is None:
             return
@@ -1894,6 +1923,8 @@ class PlayerService:
         except OSError:
             log.warning("Could not read the new output's volume", exc_info=True)
             self._report_next_device_level()
+            return
+        if keep_mute and self._muted and level <= 1e-4:
             return
         self._volume = max(0.0, min(1.0, level))
         self._muted = False
@@ -1916,6 +1947,12 @@ class PlayerService:
         if not self.volume_control_enabled():
             return
         level = self._output_volume_level()
+        remote = self._remote_volume
+        if self._volume_mode() == "network" and remote is not None:
+            remote.set_target(level)
+            if notify:
+                self._emit("volume_changed")
+            return
         route_sink = (
             self._routes_volume_to_sink() and self._volume_controller is not None
         )
@@ -1991,9 +2028,13 @@ class PlayerService:
         if cfg.remote_output_id == endpoint_id:
             return
         self._volume_apply.cancel()
+        if not self.remote_output_active():
+            self._local_volume_state = (self._volume, self._muted)
         self._release_exclusive_session()
         cfg.remote_output_id = endpoint_id
         self._config_manager.save()
+        self._muted = False
+        self._sync_remote_volume()
         self._reset_output_dependent_state()
         self._rebuild_engine_for_output_change()
         self._apply_engine_volume_policy()
@@ -2004,10 +2045,11 @@ class PlayerService:
         self._volume_apply.cancel()
         self._config_manager.config.remote_output_id = None
         self._config_manager.save()
+        self._restore_local_volume_state()
         self._reset_output_dependent_state()
         self._rebuild_engine_for_output_change()
         self._apply_engine_volume_policy()
-        self._adopt_output_volume()
+        self._adopt_output_volume(keep_mute=True)
         self._emit("playback_changed", "volume_changed")
 
     def set_output_sink(self, endpoint_id: str) -> None:
@@ -2018,7 +2060,14 @@ class PlayerService:
             return
         self._volume_apply.cancel()
         self._release_exclusive_session()
+        was_remote = self.remote_output_active()
+        same_local = (
+            was_remote
+            and endpoint_id == self._volume_controller.get_active_endpoint_id()
+        )
         self._config_manager.config.remote_output_id = None
+        if was_remote:
+            self._restore_local_volume_state()
         self._volume_controller.set_active_endpoint(endpoint_id)
         self._config_manager.config.output_sink_id = endpoint_id
         self._config_manager.save()
@@ -2027,8 +2076,57 @@ class PlayerService:
         self._reset_output_dependent_state()
         self._rebuild_engine_for_output_change()
         self._apply_engine_volume_policy()
-        self._adopt_output_volume()
-        self._emit("playback_changed")
+        self._adopt_output_volume(keep_mute=same_local)
+        self._emit("playback_changed", "volume_changed")
+
+    def _restore_local_volume_state(self) -> None:
+        """Back on a local output: its level and mute state, not the network's."""
+        self._sync_remote_volume()
+        self._volume, self._muted = self._local_volume_state
+
+    def _sync_remote_volume(self) -> None:
+        """Run one volume controller for the active network output, if any."""
+        remote = self.active_remote_output()
+        current = self._remote_volume
+        if current is not None and remote is not None and (
+            (current.host, current.port) == (remote.host, remote.port)
+        ):
+            return
+        self._remote_volume = None
+        self._remote_volume_available = False
+        if current is not None:
+            current.close()
+        if remote is None:
+            return
+        controller: RemoteMpdVolume
+
+        def on_update(available: bool, level: float | None, revision: int) -> None:
+            self._run_on_main_thread(
+                lambda: self._on_remote_volume_update(
+                    controller, available, level, revision
+                )
+            )
+
+        controller = RemoteMpdVolume(remote.host, remote.port, on_update=on_update)
+        self._remote_volume = controller
+        controller.start()
+
+    def _on_remote_volume_update(
+        self,
+        controller: RemoteMpdVolume,
+        available: bool,
+        level: float | None,
+        revision: int,
+    ) -> None:
+        if controller is not self._remote_volume:
+            return  # from an output that is no longer selected
+        mode_before = self._volume_mode()
+        self._remote_volume_available = available
+        # A level queued before the user's latest choice must not replace it.
+        if level is not None and controller.is_current(revision):
+            self._take_reported_level(max(0.0, min(1.0, level)))
+        if self._volume_mode() != mode_before:
+            self._emit("playback_changed", "volume_changed")
 
     def _reset_output_dependent_state(self) -> None:
         """Drop state computed for the previous output.
@@ -2108,6 +2206,9 @@ class PlayerService:
         return probe_linux_audio_stack()
 
     def set_volume_control_enabled(self, enabled: bool) -> None:
+        if self.remote_output_active():
+            # The network output decides (#190); never write the idle local sink.
+            return
         if enabled == self.volume_control_enabled():
             return
         prev_mode = self._volume_mode()
@@ -2225,6 +2326,10 @@ class PlayerService:
         if unsub is not None:
             unsub()
         self._volume_apply.prepare_shutdown()
+        remote_volume = self._remote_volume
+        self._remote_volume = None
+        if remote_volume is not None:
+            remote_volume.close(wait=1.0)
         controller = self._volume_controller
         if controller is not None:
             close = getattr(controller, "close", None)
@@ -3069,8 +3174,8 @@ class PlayerService:
 
     def _volume_mode(self) -> VolumeMode:
         if self.remote_output_active():
-            # The level is set on the remote endpoint; Tunes never touches it.
-            return "fixed"
+            # MPD's own volume when the server reports one (#190), else fixed.
+            return "network" if self._remote_volume_available else "fixed"
         if self._config_manager.config.volume_control_mode == "fixed":
             return "fixed"
         return self._auto_volume_mode()

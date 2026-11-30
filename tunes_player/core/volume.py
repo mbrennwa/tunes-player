@@ -10,7 +10,8 @@ VolumeListener = Callable[[float], None]
 Unsubscribe = Callable[[], None]
 
 BitPerfectPotential = Literal["direct", "capable", "none"]
-VolumeMode = Literal["hardware", "software", "fixed"]
+# "network": a network MPD output whose server reports a volume (#190).
+VolumeMode = Literal["hardware", "software", "network", "fixed"]
 
 
 def derive_volume_mode(

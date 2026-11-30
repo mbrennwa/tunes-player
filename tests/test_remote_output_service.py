@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
 from tests.fake_mpd import FakeMpdServer
+from tests.test_mpd_volume import wait_for
 from tunes_player.core.backends.playable import PlayableSource
 from tunes_player.core.config import ConfigManager
 from tunes_player.core.models import Source, Track
@@ -114,6 +116,160 @@ class RemoteOutputServiceTests(unittest.TestCase):
         self.assertEqual(self.service._volume_mode(), "fixed")
         self.service.set_volume(0.2)
         self.assertEqual(self.server.commands_named("setvol"), [])
+
+    def _network_at(self, volume: int) -> None:
+        self.server.volume = volume
+        self._select_remote()
+        self.assertTrue(
+            wait_for(lambda: self.service.volume_mode() == "network"),
+            self.service.volume_mode(),
+        )
+        self.assertAlmostEqual(self.service.get_playback_state().volume, volume / 100)
+
+    def test_network_volume_shows_mpd_level_and_sets_it(self) -> None:
+        self._network_at(40)
+        self.assertEqual(self.server.commands_named("setvol"), [])
+
+        self.service.set_volume(0.25)
+
+        self.assertTrue(wait_for(lambda: self.server.volume == 25))
+
+    def test_volume_keys_and_mpris_style_calls_reach_mpd(self) -> None:
+        self._network_at(40)
+        self.service.adjust_volume(0.05)
+        self.assertTrue(wait_for(lambda: self.server.volume == 45))
+
+    def test_mute_keeps_the_level_to_restore(self) -> None:
+        self._network_at(40)
+        self.service.toggle_mute()
+        self.assertTrue(wait_for(lambda: self.server.volume == 0))
+        time.sleep(0.2)
+        state = self.service.get_playback_state()
+        self.assertTrue(state.muted)
+        self.assertAlmostEqual(state.volume, 0.4)
+
+        self.service.toggle_mute()
+
+        self.assertTrue(wait_for(lambda: self.server.volume == 40))
+        self.assertFalse(self.service.get_playback_state().muted)
+
+    def test_change_elsewhere_while_muted_unmutes(self) -> None:
+        self._network_at(40)
+        self.service.toggle_mute()
+        self.assertTrue(wait_for(lambda: self.server.volume == 0))
+
+        self.server.set_volume(30)
+
+        self.assertTrue(
+            wait_for(lambda: not self.service.get_playback_state().muted)
+        )
+        self.assertAlmostEqual(self.service.get_playback_state().volume, 0.3)
+
+    def test_losing_the_server_hides_volume_until_it_returns(self) -> None:
+        self._network_at(40)
+        self.server.set_volume(None)
+        self.assertTrue(wait_for(lambda: self.service.volume_mode() == "fixed"))
+        self.service.set_volume(0.9)
+        self.server.set_volume(35)
+        self.assertTrue(wait_for(lambda: self.service.volume_mode() == "network"))
+        self.assertEqual(self.server.commands_named("setvol"), [])
+        self.assertAlmostEqual(self.service.get_playback_state().volume, 0.35)
+
+    def test_leaving_restores_the_local_level(self) -> None:
+        self.service._volume = 0.33
+        self._network_at(40)
+        with patch(
+            "tunes_player.core.services.resolve_track", return_value=self._source()
+        ):
+            self.service.remove_remote_output(self.remote.id)
+        self.assertAlmostEqual(self.service.get_playback_state().volume, 0.33)
+        self.assertIsNone(self.service._remote_volume)
+
+    def test_switching_outputs_ignores_the_old_server(self) -> None:
+        other = FakeMpdServer()
+        self.addCleanup(other.close)
+        other.volume = 70
+        second = self.service.add_remote_output("Kitchen", other.host, other.port)
+        assert second is not None
+        self._network_at(40)
+
+        with patch(
+            "tunes_player.core.services.resolve_track", return_value=self._source()
+        ):
+            self.service.set_output_sink(second.id)
+        self.assertTrue(
+            wait_for(lambda: abs(self.service.get_playback_state().volume - 0.7) < 1e-6)
+        )
+        self.server.set_volume(10)
+        time.sleep(0.3)
+
+        self.assertAlmostEqual(self.service.get_playback_state().volume, 0.7)
+        self.assertEqual(other.commands_named("setvol"), [])
+        self.assertEqual(self.server.commands_named("setvol"), [])
+
+    def test_local_levels_and_preference_are_ignored_while_remote(self) -> None:
+        self._network_at(40)
+        self.service._apply_inbound_device_volume(0.9)
+        self.service.set_volume_control_enabled(False)
+
+        self.assertAlmostEqual(self.service.get_playback_state().volume, 0.4)
+        self.assertIsNone(self.service._config_manager.config.volume_control_mode)
+        self.assertEqual(self.service.volume_mode(), "network")
+
+    def _queue_external_change(self, volume: int) -> list:
+        """Change MPD elsewhere and hold the update back from the UI thread."""
+        queued: list = []
+        self.service._main_thread_hook = queued.append
+        self.server.set_volume(volume)
+        self.assertTrue(wait_for(lambda: queued))
+        return queued
+
+    def _run_queued(self, queued: list) -> None:
+        while queued:
+            queued.pop(0)()
+
+    def test_a_late_update_does_not_override_a_newer_choice(self) -> None:
+        self._network_at(40)
+        queued = self._queue_external_change(20)
+
+        self.service.set_volume(0.6)
+        self._run_queued(queued)
+
+        self.assertTrue(wait_for(lambda: self.server.volume == 60))
+        time.sleep(0.2)
+        self._run_queued(queued)
+        self.assertAlmostEqual(self.service.get_playback_state().volume, 0.6)
+
+    def test_an_update_dropped_by_a_drag_arrives_after_release(self) -> None:
+        self._network_at(40)
+        queued = self._queue_external_change(20)
+
+        self.service.begin_volume_gesture()
+        self._run_queued(queued)
+        self.assertAlmostEqual(self.service.get_playback_state().volume, 0.4)
+        self.service.end_volume_gesture()
+
+        self.assertTrue(wait_for(lambda: queued))
+        self._run_queued(queued)
+        self.assertAlmostEqual(self.service.get_playback_state().volume, 0.2)
+        self.assertEqual(self.server.commands_named("setvol"), [])
+
+    def test_busy_output_leaves_the_volume_alone(self) -> None:
+        self._network_at(40)
+        self.server.busy = True
+        self._start_local_track()
+        with patch(
+            "tunes_player.core.services.resolve_track", return_value=self._source()
+        ):
+            self.service._rebuild_engine_for_output_change()
+        self.assertTrue(
+            wait_for(lambda: self.service.poll_playback() or bool(self.errors))
+        )
+
+        self.assertEqual(self.server.commands_named("setvol"), [])
+        self.assertEqual(self.server.volume, 40)
+        self.assertEqual(self.service.volume_mode(), "network")
+        self.assertAlmostEqual(self.service.get_playback_state().volume, 0.4)
 
     # -- playback ------------------------------------------------------
 
