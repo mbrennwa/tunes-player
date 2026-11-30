@@ -7,6 +7,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -35,10 +36,15 @@ def _write_session_file(path: Path) -> None:
     )
 
 
+def _temp_session_file(test: unittest.TestCase) -> Path:
+    directory = TemporaryDirectory()
+    test.addCleanup(directory.cleanup)
+    return Path(directory.name) / "tidal-session.json"
+
+
 class TestSessionFileCredentials(unittest.TestCase):
     def test_session_file_has_credentials(self) -> None:
-        path = Path(self._testMethodName) / "tidal-session.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path = _temp_session_file(self)
         _write_session_file(path)
         self.assertTrue(_session_file_has_credentials(path))
 
@@ -77,8 +83,7 @@ def _mock_tidalapi_session(*, session_instance: MagicMock | None = None) -> Magi
 
 class TestTidalClientSessionPersistence(unittest.TestCase):
     def test_is_logged_in_true_from_file_without_network(self) -> None:
-        session_file = Path(self._testMethodName) / "tidal-session.json"
-        session_file.parent.mkdir(parents=True, exist_ok=True)
+        session_file = _temp_session_file(self)
         _write_session_file(session_file)
         client = TidalClient(session_file)
         with patch(
@@ -88,8 +93,7 @@ class TestTidalClientSessionPersistence(unittest.TestCase):
             self.assertTrue(client.is_logged_in())
 
     def test_transient_error_does_not_delete_session_file(self) -> None:
-        session_file = Path(self._testMethodName) / "tidal-session.json"
-        session_file.parent.mkdir(parents=True, exist_ok=True)
+        session_file = _temp_session_file(self)
         _write_session_file(session_file)
         tidalapi, instance = _mock_tidalapi_session()
         instance.check_login.side_effect = requests.ConnectionError("offline")
@@ -108,8 +112,7 @@ class TestTidalClientSessionPersistence(unittest.TestCase):
             self.assertTrue(session_file.is_file())
 
     def test_auth_failure_clears_session_file(self) -> None:
-        session_file = Path(self._testMethodName) / "tidal-session.json"
-        session_file.parent.mkdir(parents=True, exist_ok=True)
+        session_file = _temp_session_file(self)
         _write_session_file(session_file)
         tidalapi, instance = _mock_tidalapi_session()
         instance.check_login.side_effect = tidalapi.exceptions.AuthenticationError(
@@ -137,8 +140,7 @@ class TestTidalClientSessionPersistence(unittest.TestCase):
             self.assertFalse(client.is_logged_in())
 
     def test_refresh_attempted_when_check_login_false(self) -> None:
-        session_file = Path(self._testMethodName) / "tidal-session.json"
-        session_file.parent.mkdir(parents=True, exist_ok=True)
+        session_file = _temp_session_file(self)
         _write_session_file(session_file)
         tidalapi, instance = _mock_tidalapi_session()
         instance.check_login.side_effect = [False, True, True]
@@ -157,8 +159,7 @@ class TestTidalClientSessionPersistence(unittest.TestCase):
             self.assertTrue(client.is_logged_in())
 
     def test_concurrent_get_session_no_file_deletion(self) -> None:
-        session_file = Path(self._testMethodName) / "tidal-session.json"
-        session_file.parent.mkdir(parents=True, exist_ok=True)
+        session_file = _temp_session_file(self)
         _write_session_file(session_file)
         tidalapi, instance = _mock_tidalapi_session()
         gate = threading.Barrier(2)

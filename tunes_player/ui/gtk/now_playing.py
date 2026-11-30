@@ -15,7 +15,7 @@ from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 from tunes_player.core.services import PlaybackState, PlayerService
 from tunes_player.core.volume import debug_volume_trace
-from tunes_player.ui.gtk.art import ArtLoader
+from tunes_player.ui.gtk.art import ArtLoader, attach_art_picture
 from tunes_player.ui.gtk.util import format_duration, join_detail, source_label
 
 # Fallback clear for keyboard/scroll volume changes (pointer drags end on release).
@@ -105,7 +105,10 @@ class NowPlayingBar(Gtk.Box):
         self._art_picture.set_vexpand(False)
         self._art_picture.set_halign(Gtk.Align.FILL)
         self._art_picture.set_valign(Gtk.Align.FILL)
-        self._art.append(self._art_picture)
+        art_overlay = Gtk.Overlay()
+        art_overlay.set_size_request(_ART_PIXEL_SIZE, _ART_PIXEL_SIZE)
+        attach_art_picture(art_overlay, self._art_picture)
+        self._art.append(art_overlay)
 
         self._attach_art_click(self._art)
         row.append(self._art)

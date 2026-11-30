@@ -116,12 +116,9 @@ class LoggingConfigTests(unittest.TestCase):
             "tunes_player.core.config.user_state_dir",
             return_value="/tmp/fake-state/tunes-player",
         ):
-            manager = ConfigManager(Path("/tmp/unused-config.json"))
+            manager = ConfigManager()
             self.assertEqual(manager.state_dir, Path("/tmp/fake-state/tunes-player"))
-        self.assertEqual(
-            str(ConfigManager(Path("/tmp/unused-config.json")).state_dir),
-            user_state_dir(APP_NAME),
-        )
+        self.assertEqual(str(ConfigManager().state_dir), user_state_dir(APP_NAME))
 
 
 if __name__ == "__main__":

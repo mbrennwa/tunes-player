@@ -136,6 +136,22 @@ will work for Qt signals later).
 - **Streaming** art is an HTTPS URL set when the catalog row is fetched (Qobuz/TIDAL APIs).
   It lives on the in-memory `Release` object (and shell cache payload), not in
   `LibraryStore`. UI must not re-resolve streaming covers through the local store.
+- **Loading** goes through one `ArtLoader` (`ui/gtk/art.py`, #199): a 128 MB memory
+  cache of textures, then a disk thumbnail, then the local art file or a download.
+  File and network access runs on worker queues (visible tiles first, downloads
+  separate, failed downloads retried); widgets are only touched on the main loop.
+  Covers up to the largest grid tile share one size, so resizing does not reload.
+- **Thumbnails** live in `{cache_dir}/art-thumbnails/`, limited to 200 MB with the
+  least recently used evicted. The key of a local cover includes the source file's
+  modification time and size, so changed files get a new entry. Deleting the folder
+  is safe.
+- Show covers with `attach_art_picture()`: the decoded image can be larger than the
+  widget and must not size it.
+
+**Config directories:** the default `ConfigManager()` uses the XDG config, data,
+state and cache directories. `ConfigManager(path)` keeps data, state and cache beside
+`path`, so a separate config can never prune the user's library. The pytest
+configuration also redirects the XDG directories to a temporary folder.
 
 **Errors and logging:**
 

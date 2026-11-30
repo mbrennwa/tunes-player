@@ -178,6 +178,21 @@ class ArtCacheMaintenanceTests(unittest.TestCase):
         self.assertIsNotNone(find_cached_art_path(self._data_dir, stale_id))
         self.assertIsNotNone(find_cached_art_path(self._data_dir, missing_id))
 
+    def test_upsert_replaces_cover_of_another_format_without_leftovers(self) -> None:
+        album_id = ids.release_id("Artist", "Album")
+        for data, mime_type in ((b"jpeg-bytes", "image/jpeg"), (b"png-bytes", "image/png")):
+            upsert_album_art(
+                self._connection,
+                data_dir=self._data_dir,
+                album_id=album_id,
+                art_data=data,
+                mime_type=mime_type,
+            )
+
+        path = find_cached_art_path(self._data_dir, album_id)
+        self.assertEqual(path.read_bytes(), b"png-bytes")
+        self.assertEqual(list((self._data_dir / "art").iterdir()), [path])
+
     def test_upsert_uses_track_album_id_for_cache_key(self) -> None:
         album_id = ids.synthetic_release_id(ids.track_id("/music/one.flac"))
         upsert_album_art(

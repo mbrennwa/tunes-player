@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
-from platformdirs import user_config_dir, user_data_dir, user_state_dir
+from platformdirs import user_cache_dir, user_config_dir, user_data_dir, user_state_dir
 
 from tunes_player.core.home import (
     NEW_MUSIC_LOCAL_WITHIN_DAYS_DEFAULT,
@@ -152,6 +152,9 @@ class AppConfig:
 class ConfigManager:
     def __init__(self, path: Path | None = None) -> None:
         self._path = path or Path(user_config_dir(APP_NAME)) / "config.json"
+        # A config kept elsewhere is self-contained, so that it can never change
+        # or prune the library that belongs to the default config.
+        self._own_root = None if path is None else path.parent
         self._config = AppConfig()
 
     @property
@@ -160,12 +163,23 @@ class ConfigManager:
 
     @property
     def data_dir(self) -> Path:
+        if self._own_root is not None:
+            return self._own_root / "data"
         return Path(user_data_dir(APP_NAME))
 
     @property
     def state_dir(self) -> Path:
         """XDG state directory for runtime logs and similar non-portable state (#76)."""
+        if self._own_root is not None:
+            return self._own_root / "state"
         return Path(user_state_dir(APP_NAME))
+
+    @property
+    def cache_dir(self) -> Path:
+        """XDG cache directory for data that can be recreated at any time."""
+        if self._own_root is not None:
+            return self._own_root / "cache"
+        return Path(user_cache_dir(APP_NAME))
 
     @property
     def database_path(self) -> Path:
